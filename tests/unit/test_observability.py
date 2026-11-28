@@ -74,7 +74,7 @@ class _FakeLogs:
 def test_run_queries_starts_every_panel_and_polls_to_complete() -> None:
     client = _FakeLogs()
     done = obs._run_queries(client, "/neu/api", 0, 10)
-    assert set(done) == set(obs.QUERIES)
+    assert set(done) == set(obs.QUERIES) | {"_skipped"} and done["_skipped"] == []
     assert len(client.started) == len(obs.QUERIES)
 
 

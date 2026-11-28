@@ -58,11 +58,15 @@ TOP_CASES = 10
 
 
 def queries(hours: int) -> dict[str, str]:
-    """QUERIES plus the token trend, binned by hour for a day and by 6 hours for a week."""
+    """QUERIES plus the token trend, binned by hour for a day and by 6 hours for a week. The bin is not aliased (Logs
+    Insights names the field "bin(1h)"); build_llm reads it and sorts the rows by time."""
     step = "1h" if hours <= 24 else "6h"
     return {**QUERIES, "llm_trend": f'filter event = "llm_call" | stats sum(input_tokens) as input, '
-                                    f'sum(output_tokens) as output, sum(cost_usd) as cost by bin({step}) as bucket '
-                                    f'| sort bucket asc | limit 200'}
+                                    f'sum(output_tokens) as output, sum(cost_usd) as cost by bin({step})'}
+
+
+def _bin_time(row: dict[str, str]) -> str:
+    return next((v for k, v in row.items() if k.startswith("bin(")), "")
 
 
 def log_groups(setting: str | None) -> list[str]:
@@ -163,9 +167,9 @@ def build_llm(results: dict[str, list[dict[str, str]]], hours: int, daily_budget
         "llm_models": [{"model": r.get("model") or "unknown", "calls": _count(r.get("calls")),
                         "input_tokens": _count(r.get("input")), "output_tokens": _count(r.get("output")),
                         "cost_usd": round(_num(r.get("cost")), 6)} for r in results.get("llm_models", [])],
-        "llm_trend": [{"time": r.get("bucket", ""), "input_tokens": _count(r.get("input")),
+        "llm_trend": [{"time": _bin_time(r), "input_tokens": _count(r.get("input")),
                        "output_tokens": _count(r.get("output")), "cost_usd": round(_num(r.get("cost")), 6)}
-                      for r in results.get("llm_trend", [])],
+                      for r in sorted(results.get("llm_trend", []), key=_bin_time)],
         "top_cases": sorted(cases, key=lambda c: (-c["tokens"], c["case_id"]))[:TOP_CASES],
         "mcp_tools": [{"tool": r.get("tool") or "unknown", "calls": _count(r.get("calls")),
                        "p95_ms": to_number(r.get("p95")), "errors": mcp_errors.get(r.get("tool", ""), 0)}
@@ -191,6 +195,7 @@ def build_summary(results: dict[str, list[dict[str, str]]], hours: int, daily_bu
     node_errors = {r.get("node", ""): _count(r.get("errors")) for r in results.get("node_errors", [])}
     return {
         **build_llm(results, hours, daily_budget),
+        "skipped_panels": [r["name"] for r in results.get("_skipped", [])],
         "enabled": True,
         "window_hours": hours,
         "case_runs": _count(runs.get("runs")),
@@ -224,13 +229,22 @@ def build_summary(results: dict[str, list[dict[str, str]]], hours: int, daily_bu
 
 def _run_queries(client: Any, groups: str | list[str], start: int, end: int,
                  panels: dict[str, str] | None = None) -> dict[str, list[dict[str, str]]]:
-    """Starts every panel's query over all log groups, then polls until each completes or the timeout passes."""
+    """Starts every panel's query over all log groups, then polls until each completes or the timeout passes. A query
+    that Logs Insights rejects (MalformedQueryException) skips only its own panel; its name is logged and returned in
+    done["_skipped"], so one bad query does not take the whole page down."""
     names = [groups] if isinstance(groups, str) else groups
-    pending = {
-        name: client.start_query(logGroupNames=names, startTime=start, endTime=end, queryString=q, limit=1000)["queryId"]
-        for name, q in (panels or QUERIES).items()
-    }
-    done: dict[str, list[dict[str, str]]] = {}
+    pending: dict[str, str] = {}
+    skipped: list[str] = []
+    for name, q in (panels or QUERIES).items():
+        try:
+            pending[name] = client.start_query(logGroupNames=names, startTime=start, endTime=end, queryString=q,
+                                               limit=1000)["queryId"]
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "MalformedQueryException":
+                raise
+            log.warning("observability query %s rejected as malformed; its panel is skipped", name)
+            skipped.append(name)
+    done: dict[str, list[dict[str, str]]] = {"_skipped": [{"name": n} for n in skipped]}
     deadline = time.monotonic() + POLL_TIMEOUT_S
     while pending:
         for name, query_id in list(pending.items()):
@@ -268,3 +282,27 @@ def summary(hours: int) -> dict[str, Any]:
     result = build_summary(raw, hours, settings.llm_daily_token_budget)
     _cache[hours] = (now, result)
     return result
+
+
+def check(hours: int = 24) -> dict[str, str]:
+    """Runs each panel's query alone and reports ok, malformed or the failure class. For `python -m
+    app.services.observability`, on the box, to find a query that Logs Insights rejects."""
+    settings = get_settings()
+    groups = log_groups(settings.observability_log_group)
+    if not groups:
+        return {"config": "OBSERVABILITY_LOG_GROUP is not set"}
+    client = boto3.client("logs", region_name=settings.observability_region or settings.bedrock_region)
+    now = int(time.time())
+    out: dict[str, str] = {}
+    for name, q in queries(hours).items():
+        try:
+            done = _run_queries(client, groups, now - hours * 3600, now, {name: q})
+            out[name] = "malformed" if done["_skipped"] else f"ok, {len(done.get(name, []))} rows"
+        except (BotoCoreError, ClientError, ObservabilityError) as exc:
+            out[name] = type(exc).__name__
+    return out
+
+
+if __name__ == "__main__":
+    for panel, status in check().items():
+        print(f"{panel:18} {status}")
