@@ -48,4 +48,4 @@ def test_llm_retries_are_bounded():
     from app.services import llm
 
     src = inspect.getsource(llm._complete)  # complete_json's provider calls
-    assert "range(3)" in src  # at most 3 provider calls per request
+    assert "range(ATTEMPTS)" in src and llm.ATTEMPTS == 3  # at most 3 provider calls per request

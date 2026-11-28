@@ -1,0 +1,24 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: pass_through
+description: Money comes in and nearly all of it goes out again within 48 hours.
+source: FinCEN SAR narrative guidance (rapid movement of funds); FATF indicators. Rule R4.
+checks:
+  - id: received
+    metric: in_count
+    op: ">="
+    value: 1
+  - id: sent
+    metric: out_count
+    op: ">="
+    value: 1
+  - id: same_amount_out
+    description: Out over in between 0.8 and 1.2.
+    metric: pass_through_ratio
+    op: between
+    value: [0.8, 1.2]
+  - id: rule_r4
+    metric: rule_fired
+    params: {rule: R4_pass_through}
+    op: "=="
+    value: 1
+    required: false

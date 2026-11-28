@@ -1,0 +1,21 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: funnel
+description: Many unrelated senders pay into one account, which then moves most of the money on.
+source: FinCEN funnel account advisory (FIN-2014-A005); FATF fan-in indicators. Rule R3.
+checks:
+  - id: many_sources
+    description: At least 10 distinct senders in the window (the R3 threshold).
+    metric: distinct_sources
+    op: ">="
+    value: 10
+  - id: moved_on
+    description: At least half of what came in was sent out again in the window.
+    metric: pass_through_ratio
+    op: ">="
+    value: 0.5
+  - id: rule_r3
+    metric: rule_fired
+    params: {rule: R3_fan_in}
+    op: "=="
+    value: 1
+    required: false

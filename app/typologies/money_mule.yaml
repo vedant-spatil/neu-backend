@@ -1,0 +1,19 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: money_mule
+description: An account used to receive money from several parties and forward it on, keeping a small share.
+source: FATF money mule indicators; Europol EMMA guidance.
+checks:
+  - id: several_senders
+    metric: distinct_sources
+    op: ">="
+    value: 3
+  - id: forwards_most
+    metric: pass_through_ratio
+    op: between
+    value: [0.8, 1.0]
+  - id: mule_pattern
+    description: Asked of the light model only when the checks above are met.
+    metric: llm
+    question: >-
+      Do the transactions show the subject receiving money from several unrelated senders and forwarding each
+      amount on to other parties within about a day, keeping a small share each time?

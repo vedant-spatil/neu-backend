@@ -12,33 +12,22 @@ TYPOLOGY_NAMES = [
     "scatter_gather",
 ]
 
-TYPOLOGY_SCHEMA: dict[str, Any] = {
+# One "llm" check of a typology (app/services/typology_judge.py, plan.md section 25 phase 1.2). Typologies are chosen
+# in code from app/typologies/*.yaml; the model only answers a check the code cannot evaluate.
+CHECK_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "typologies": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "enum": TYPOLOGY_NAMES},
-                    "confidence": {"type": "number"},
-                    "evidence_txn_ids": {"type": "array", "items": {"type": "integer"}},
-                },
-                "required": ["name", "confidence", "evidence_txn_ids"],
-                "additionalProperties": False,
-            },
-        },
-        "summary": {"type": "string"},
+        "result": {"type": "string", "enum": ["met", "not_met", "unknown"]},
+        "evidence_txn_ids": {"type": "array", "items": {"type": "integer"}},
     },
-    "required": ["typologies", "summary"],
+    "required": ["result", "evidence_txn_ids"],
     "additionalProperties": False,
 }
 
-TYPOLOGY_SYSTEM = (
-    "You label anti-money-laundering typologies from the evidence supplied. "
-    "Use only the facts given. Choose from the allowed names only. "
-    "Return a typology only when the transactions support it; otherwise return an empty list. "
-    "Cite only transaction ids from the evidence. Return JSON only."
+CHECK_SYSTEM = (
+    "You answer one question about anti-money-laundering evidence. Use only the transactions given. "
+    "Answer met only when the transactions show it, not_met when they show otherwise, and unknown when they "
+    "are not enough to tell. Cite only txn_id values from the transactions. Return JSON only."
 )
 
 SAR_SCHEMA: dict[str, Any] = {

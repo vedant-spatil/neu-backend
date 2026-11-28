@@ -9,21 +9,14 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db.models import Case, Party, SarDraft, Transaction, TriageScore
-from app.orchestration.prompts import (
-    SAR_SCHEMA,
-    SAR_SYSTEM,
-    TYPOLOGY_NAMES,
-    TYPOLOGY_SCHEMA,
-    TYPOLOGY_SYSTEM,
-)
-from app.services import graph_store, llm, pii, sanctions
+from app.orchestration.prompts import SAR_SCHEMA, SAR_SYSTEM
+from app.services import graph_store, llm, pii, sanctions, typology_judge
 from app.services.audit import write_event
 from app.services.errors import describe_error
 from app.services.pii import encrypt_map
 
 WINDOW = timedelta(hours=48)
 MAX_COUNTERPARTIES = 10
-LIGHT_MAX_TOKENS = 1200  # typology answers were cut off at 800 tokens, which Groq reports as tool_use_failed
 HEAVY_MAX_TOKENS = 2000
 
 
@@ -135,6 +128,8 @@ def _evidence_ids(state: dict[str, Any]) -> set[int]:
     for rows in (state.get("paths") or {}).values():
         for r in rows:
             ids.update(r.get("txn_ids") or [])
+    for t in state.get("typologies") or []:  # read from the database by the typology judge, so they exist
+        ids.update(t.get("evidence_txn_ids") or [])
     return {int(i) for i in ids}
 
 
@@ -160,36 +155,11 @@ def _txn_rows(db: Session, ids: list[int]) -> list[dict[str, Any]]:
 
 
 def typology(db: Session, state: dict[str, Any]) -> dict[str, Any]:
-    s = get_settings()
-    evidence = {
-        "transactions": _txn_rows(db, sorted(_evidence_ids(state))),
-        "alert_rules": state.get("alert_rules", []),
-        "paths": {k: [{kk: vv for kk, vv in r.items() if kk != "party_token_account"} for r in v][:5]
-                  for k, v in (state.get("paths") or {}).items()},
-        "screening_hit_count": len(state.get("screening_hits", [])),
-        "txn_ids": sorted(_evidence_ids(state))[:200],
-        "allowed_names": TYPOLOGY_NAMES,
-    }
-    try:
-        out = llm.complete_json(
-            db,
-            model=s.llm_model_light,
-            system=TYPOLOGY_SYSTEM,
-            user=str(evidence),
-            schema_name="typology",
-            schema=TYPOLOGY_SCHEMA,
-            max_completion_tokens=LIGHT_MAX_TOKENS,
-        )
-    except llm.LlmError as exc:
-        write_event(db, state["case_id"], "typology", "error", {"error": describe_error(exc)})
-        return {"failures": ["typology: llm failed"]}
-    allowed = _evidence_ids(state)
-    clean = []
-    for t in out.get("typologies", []):
-        ids = [i for i in t.get("evidence_txn_ids", []) if i in allowed]
-        clean.append({**t, "evidence_txn_ids": ids, "dropped_ids": len(t.get("evidence_txn_ids", [])) - len(ids)})
-    write_event(db, state["case_id"], "typology", "done", {"count": len(clean)})
-    return {"typologies": clean}
+    """Typology judge (plan.md section 25, phase 1.2): the checks in app/typologies/*.yaml are evaluated in code, and the
+    light model answers only "llm" checks. A typology is proposed only when its required checks are met."""
+    judgement = typology_judge.run(db, state)
+    write_event(db, state["case_id"], "typology", "done", judgement.event)
+    return {"typologies": judgement.proposed}
 
 
 def _store_identities(db: Session, case_id: int, identities: dict[str, str], token_accounts: dict[str, str]) -> None:
@@ -217,7 +187,8 @@ def report_writer(db: Session, state: dict[str, Any]) -> dict[str, Any]:
         "subject_token": token_of.get(state["account_id"]),
         "alert_ts": state["alert_ts"],
         "rules": state.get("alert_rules", []),
-        "typologies": [{k: v for k, v in t.items() if k != "dropped_ids"} for t in state.get("typologies", [])],
+        "typologies": [{k: t.get(k) for k in ("name", "confidence", "evidence_txn_ids", "met_checks")}
+                       for t in state.get("typologies", [])],
         "screening_hits": [{"token": token_of.get(h["party_token_account"]), "dataset": h["dataset"],
                             "program_id": h.get("program_id"), "score": h["score"]}
                            for h in state.get("screening_hits", [])],

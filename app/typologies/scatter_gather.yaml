@@ -1,0 +1,18 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: scatter_gather
+description: The subject sends to several intermediaries, which forward the money to one common sink.
+source: IBM AML synthetic data patterns (scatter-gather); FATF layering indicators. Rule R6.
+checks:
+  - id: rule_r6
+    metric: rule_fired
+    params: {rule: R6_scatter_gather}
+    op: "=="
+    value: 1
+  - id: forwarded_to_one_sink
+    description: >-
+      At least 3 intermediaries each forwarded at least 80% of what the subject sent them to the same sink in the
+      window. R6 only needs the paths to exist; this checks that the money actually moved through them.
+    metric: forwarders_to_one_sink
+    params: {min_share: 0.8}
+    op: ">="
+    value: 3
