@@ -31,6 +31,13 @@ def test_timed_success_records_status_and_duration(caplog) -> None:
     assert "error_type" not in line
 
 
+def test_timed_block_can_add_fields(caplog) -> None:
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"), timed("llm_call", model="m") as line:
+        line["input_tokens"] = 42
+    line = _last_json(caplog)
+    assert line["model"] == "m" and line["input_tokens"] == 42 and line["status"] == "ok"
+
+
 def test_timed_failure_records_class_only_and_reraises(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="neu.telemetry"), pytest.raises(ValueError), \
             timed("case_run", case_id=9, attempt=1, mode="start"):

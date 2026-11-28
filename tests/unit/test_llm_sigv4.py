@@ -12,7 +12,7 @@ from app.services import llm
 
 def _bedrock_settings(bearer: str = "") -> SimpleNamespace:
     return SimpleNamespace(llm_provider="bedrock", bedrock_api_key=bearer, bedrock_region="ap-south-1",
-                           groq_api_key="")
+                           groq_api_key="", llm_cache_read=True, llm_model_heavy="", llm_model_light="")
 
 
 def _tool_answer() -> httpx.Response:

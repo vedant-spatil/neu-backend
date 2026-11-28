@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     bedrock_region: str = "ap-south-1"
     llm_model_heavy: str = ""
     llm_model_light: str = ""
+    # Estimated cost on each llm_call telemetry line: USD per 1M tokens, per model role. 0 leaves the cost at 0.
+    llm_price_heavy_in: float = 0.0
+    llm_price_heavy_out: float = 0.0
+    llm_price_light_in: float = 0.0
+    llm_price_light_out: float = 0.0
+    # False skips reading llm_cache (answers are still written), so a baseline run pays for and counts every call.
+    llm_cache_read: bool = True
 
     pii_encryption_key: str = ""
 

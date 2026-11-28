@@ -8,6 +8,9 @@ LLM_MODEL_LIGHT, so switching provider is a .env change:
 
 Structured output: one tool whose parameters are the caller's JSON schema, and the model is forced to call it.
 Every call is cached by a hash of (provider, model, system, user, schema), so reruns cost no tokens.
+
+Every call writes one "llm_call" telemetry line: the agent and case from the telemetry context, token counts from the
+provider's usage block, cache hit, retries, throttling, truncation and estimated cost. Never the prompt or the answer.
 """
 
 import hashlib
@@ -26,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db.models import LlmCache
+from app.services.telemetry import context_fields, timed
 
 TIMEOUT_SECONDS = 60.0
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
@@ -89,6 +93,19 @@ def _groq_parse(payload: dict[str, Any], tool_name: str) -> dict[str, Any]:
     raise LlmError(f"no tool call for {tool_name} in response")
 
 
+def _groq_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Token counts as Groq reports them. prompt_tokens includes any cached tokens."""
+    usage = payload.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    return {
+        "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "output_tokens": int(usage.get("completion_tokens") or 0),
+        "cache_read_tokens": int(cached),
+        "cache_write_tokens": 0,
+        "truncated": any(c.get("finish_reason") == "length" for c in payload.get("choices", [])),
+    }
+
+
 # ---- Amazon Bedrock: Converse API -----------------------------------------------------------------------------
 
 def _sigv4_headers(url: str, payload: bytes, region: str) -> dict[str, str]:
@@ -135,11 +152,39 @@ def _bedrock_parse(payload: dict[str, Any], tool_name: str) -> dict[str, Any]:
     raise LlmError(f"no toolUse block for {tool_name} in response")
 
 
+def _bedrock_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Token counts from the Converse usage block. inputTokens excludes prompt-cache reads and writes."""
+    usage = payload.get("usage") or {}
+    return {
+        "input_tokens": int(usage.get("inputTokens") or 0),
+        "output_tokens": int(usage.get("outputTokens") or 0),
+        "cache_read_tokens": int(usage.get("cacheReadInputTokens") or 0),
+        "cache_write_tokens": int(usage.get("cacheWriteInputTokens") or 0),
+        "truncated": payload.get("stopReason") == "max_tokens",
+    }
+
+
 # Provider name -> (build the request, read the answer). Add a provider here and in config.
 PROVIDERS: dict[str, tuple[Callable[..., Request], Callable[[dict[str, Any], str], dict[str, Any]]]] = {
     "groq": (_groq_request, _groq_parse),
     "bedrock": (_bedrock_request, _bedrock_parse),
 }
+# Provider name -> read the token counts from a successful response.
+USAGE: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "groq": _groq_usage,
+    "bedrock": _bedrock_usage,
+}
+
+
+def _cost_usd(settings: Any, model: str, usage: dict[str, Any]) -> float:
+    """Estimate from the per-role prices in settings (USD per 1M tokens). Prompt-cache tokens are not priced."""
+    if model == settings.llm_model_heavy:
+        price_in, price_out = settings.llm_price_heavy_in, settings.llm_price_heavy_out
+    elif model == settings.llm_model_light:
+        price_in, price_out = settings.llm_price_light_in, settings.llm_price_light_out
+    else:
+        return 0.0
+    return round((usage["input_tokens"] * price_in + usage["output_tokens"] * price_out) / 1_000_000, 6)
 
 
 def _post(req: Request) -> httpx.Response:
@@ -166,14 +211,26 @@ def complete_json(
     schema: dict[str, Any],
     max_completion_tokens: int,
 ) -> dict[str, Any]:
-    provider = get_settings().llm_provider
+    settings = get_settings()
+    provider = settings.llm_provider
     if provider not in PROVIDERS:
         raise LlmError(f"unknown LLM_PROVIDER {provider!r}; use one of {sorted(PROVIDERS)}")
     if not model:
         raise LlmError("model not set (LLM_MODEL_HEAVY / LLM_MODEL_LIGHT)")
+    with timed("llm_call", **context_fields(), provider=provider, model=model) as line:
+        line.update(llm_cache_hit=False, input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
+                    truncated=False, retries=0, throttled=0, cost_usd=0.0)
+        return _complete(db, settings, provider, model, system, user, schema_name, schema, max_completion_tokens,
+                         line)
+
+
+def _complete(db: Session, settings: Any, provider: str, model: str, system: str, user: str, schema_name: str,
+              schema: dict[str, Any], max_completion_tokens: int, line: dict[str, Any]) -> dict[str, Any]:
+    """The cache lookup and provider calls behind complete_json. Fills the telemetry line as it goes."""
     key = _cache_key(provider, model, system, user, schema)
     hit = db.get(LlmCache, key)
-    if hit is not None:
+    if hit is not None and settings.llm_cache_read:
+        line["llm_cache_hit"] = True
         return hit.response
 
     build, parse = PROVIDERS[provider]
@@ -182,13 +239,23 @@ def complete_json(
     last_err: Exception | None = None
     # At most 3 provider calls per request (test_no_loops checks this bound).
     for attempt in range(3):
+        line["retries"] = attempt
         try:
             resp = _post(req)
             if resp.is_success:
-                parsed = parse(resp.json(), schema_name)
-                db.add(LlmCache(key=key, response=parsed))
+                body = resp.json()
+                # Tokens are counted before parsing: a response without the tool call was still paid for.
+                usage = USAGE[provider](body)
+                line.update(usage, cost_usd=_cost_usd(settings, model, usage))
+                parsed = parse(body, schema_name)
+                if hit is None:
+                    db.add(LlmCache(key=key, response=parsed))
+                else:  # the cache was skipped (LLM_CACHE_READ=false); refresh the stored answer
+                    hit.response = parsed
                 db.commit()
                 return parsed
+            if resp.status_code == 429:
+                line["throttled"] += 1
             if resp.status_code in (429, 500, 502, 503):
                 last_err = LlmError(f"HTTP {resp.status_code}")
                 time.sleep(_wait_seconds(resp, attempt))

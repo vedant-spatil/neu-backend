@@ -27,7 +27,9 @@ def _ok_body() -> dict:
 
 @pytest.fixture
 def groq(monkeypatch):
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(llm_provider="groq", groq_api_key="test-key"))
+    settings = SimpleNamespace(llm_provider="groq", groq_api_key="test-key", llm_cache_read=True, llm_model_heavy="",
+                               llm_model_light="")
+    monkeypatch.setattr(llm, "get_settings", lambda: settings)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     db = MagicMock()
     db.get.return_value = None
