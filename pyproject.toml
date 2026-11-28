@@ -26,6 +26,7 @@ dependencies = [
     "faker>=26.0",
     "cryptography>=42.0",
     "python-multipart>=0.0.9",
+    "mcp>=2.3,<3",  # MCP server for the AML tools (app/mcp, plan.md section 25 phase 1.1)
     # "celery[redis]>=5.4",  # disabled: Celery and Redis are commented out
 ]
 

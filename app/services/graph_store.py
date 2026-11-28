@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from neo4j import Driver, GraphDatabase
+from neo4j import READ_ACCESS, Driver, GraphDatabase, ManagedTransaction, unit_of_work
 
 from app.config import get_settings
 
@@ -71,7 +71,17 @@ LIMIT 50
 QUERY_TIMEOUT_S = 10
 
 
+# The only Cypher that runs. Callers (the Flow Tracer, the MCP server) pick a name; unknown names are a KeyError.
+TEMPLATES = {"fan_out": FAN_OUT, "fan_in": FAN_IN, "cycle": CYCLE}
+
+
+@unit_of_work(timeout=QUERY_TIMEOUT_S)
+def _read(tx: ManagedTransaction, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    return [dict(r) for r in tx.run(query, params)]
+
+
 def run_template(name: str, **params: Any) -> list[dict[str, Any]]:
-    query = {"fan_out": FAN_OUT, "fan_in": FAN_IN, "cycle": CYCLE}[name]
-    with driver().session() as session:
-        return [dict(r) for r in session.run(query, timeout=QUERY_TIMEOUT_S, **params)]
+    """Runs a named template in a read transaction, so Neo4j refuses any write (plan.md section 25, phase 1.1)."""
+    query = TEMPLATES[name]
+    with driver().session(default_access_mode=READ_ACCESS) as session:
+        return session.execute_read(_read, query, params)

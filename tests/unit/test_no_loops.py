@@ -29,6 +29,15 @@ def test_workflow_graph_is_acyclic():
     assert not _has_cycle(edges)
 
 
+def test_typology_runs_after_flow_and_screening():
+    """Typology reads the flow paths and screening hits, so it must run after both (plan.md section 25, phase 1.0)."""
+    g = build_graph(checkpointer=None).get_graph()
+    edges = {(e.source, e.target) for e in g.edges}
+    assert {("flow_tracer", "join"), ("screening", "join"), ("join", "typology"),
+            ("typology", "report_writer")} <= edges
+    assert ("load_counterparties", "typology") not in edges
+
+
 def test_recursion_limit_is_bounded():
     assert 0 < RECURSION_LIMIT <= 25
 

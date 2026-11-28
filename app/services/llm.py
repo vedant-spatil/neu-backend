@@ -195,9 +195,13 @@ def _post(req: Request) -> httpx.Response:
 
 
 def _wait_seconds(resp: httpx.Response, attempt: int) -> float:
-    """Throttling (429) clears within about a minute on the free tier, so wait longer for it."""
+    """Throttling (429) clears within about a minute on the free tier, so wait longer for it. A numeric retry-after
+    header (Groq sends one) is used instead, plus one second, capped at a minute."""
     if resp.status_code == 429:
-        return 15.0 * (attempt + 1)
+        try:
+            return min(60.0, max(1.0, float(resp.headers["retry-after"])) + 1.0)
+        except (KeyError, ValueError):
+            return 15.0 * (attempt + 1)
     return 2.0 * (attempt + 1)
 
 
