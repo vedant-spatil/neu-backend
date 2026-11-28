@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -24,6 +25,9 @@ class Settings(BaseSettings):
     # LLM provider for app/services/llm.py: "groq" or "bedrock". Model names (below) are IDs for that provider.
     llm_provider: str = "groq"
     groq_api_key: str = ""
+    # How Groq returns JSON: "tool" (one forced tool call) or "schema" (response_format json_schema; strict when the
+    # schema allows it). gpt-oss on Groq sometimes skips a forced tool call; compare no_tool_call per mode first.
+    groq_json_mode: Literal["tool", "schema"] = "tool"
     bedrock_api_key: str = ""
     bedrock_region: str = "ap-south-1"
     llm_model_heavy: str = ""
@@ -101,6 +105,10 @@ class Settings(BaseSettings):
     ask_max_tool_calls: int = 4
     # 1.5: a light-model check of each SAR draft, and one heavy-model revision when it finds problems.
     sar_critic_enabled: bool = True
+    # True runs the light-model critic only when a check in code fails (cited IDs dropped, over 250 words, a typology
+    # named but not proposed, an unknown party token). Saves its call on clean drafts; turn on after reading revised
+    # SARs by hand and finding the model's findings add little.
+    sar_critic_gated: bool = False
     # 1.6: policy passages (app/policy/*.yaml) given to the SAR writer for the proposed typologies.
     policy_max_passages: int = 3
     # 1.7: news search for business-name parties (GDELT). Off by default: it sends those names outside the backend.

@@ -172,9 +172,54 @@ def test_run_template_uses_a_read_transaction(monkeypatch):
         graph_store.run_template("not_a_template", acct="a")
 
 
-def test_server_lists_the_five_tools_and_maps_refusals():
+def test_counterparties_checks_the_window_and_audits(monkeypatch, fake_db):
+    set_db, audit = fake_db
+    set_db(FakeDb(SimpleNamespace(state={})))
+    with pytest.raises(tools.Refused, match="7 days"):
+        tools.counterparties("acct1", "2022-09-01T00:00:00", "2022-09-20T00:00:00")
+    seen: dict[str, Any] = {}
+
+    def fake_flows(_db, acct, start, end):
+        seen.update(acct=acct, start=start, end=end)
+        return {"in": {}, "out": {}}
+
+    monkeypatch.setattr(tools.flows, "counterparties", fake_flows)
+    assert tools.counterparties("acct1", "2022‑09‑01T00:00:00", "2022-09-02T00:00:00Z", case_id=9) == \
+        {"in": {}, "out": {}}
+    assert seen == {"acct": "acct1", "start": datetime(2022, 9, 1), "end": datetime(2022, 9, 2)}
+    assert audit[0][:3] == (9, "mcp", "counterparties")
+
+
+def test_flows_query_is_bounded_and_per_currency(monkeypatch):
+    from app.services import flows
+
+    sql: list[str] = []
+
+    class Result:
+        def one(self):
+            return (36, 36)
+
+        def all(self):
+            return []
+
+        def scalar_one(self):
+            return 2
+
+    class Db:
+        def execute(self, q):
+            sql.append(str(q.compile(dialect=postgresql.dialect())))
+            return Result()
+
+    out = flows.counterparties(Db(), "A", datetime(2022, 9, 1), datetime(2022, 9, 2))  # type: ignore[arg-type]
+    assert out["in"]["counterparties"] == 36 and out["self_transfers"] == 2
+    assert all("UPDATE" not in s and "DELETE" not in s and "INSERT" not in s for s in sql)
+    assert any("GROUP BY transactions.payment_currency" in s for s in sql)
+    assert sum("LIMIT" in s for s in sql) == 2  # one capped row list per side
+
+
+def test_server_lists_the_six_tools_and_maps_refusals():
     names = {t.name for t in asyncio.run(server.server.list_tools())}
-    assert names == {"graph_template", "screen_party", "score_account", "query_cases", "case_events"}
+    assert names == {"counterparties", "graph_template", "screen_party", "score_account", "query_cases", "case_events"}
     with pytest.raises(server.ToolError, match="unknown template"):
         asyncio.run(server.server.call_tool("graph_template", {"name": "x", "account_id": "a", **WINDOW}))
 

@@ -70,10 +70,10 @@ def _cache_key(provider: str, model: str, system: str, user: str, schema: dict[s
 
 def _groq_request(model: str, system: str, user: str, schema_name: str, schema: dict[str, Any],
                   max_tokens: int) -> Request:
-    key = get_settings().groq_api_key
-    if not key:
+    settings = get_settings()
+    if not settings.groq_api_key:
         raise LlmError("GROQ_API_KEY not set")
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -81,30 +81,57 @@ def _groq_request(model: str, system: str, user: str, schema_name: str, schema: 
         ],
         "temperature": 0,
         "max_completion_tokens": max_tokens,
-        "tools": [{
+    }
+    if settings.groq_json_mode == "schema":
+        # Structured Outputs. Strict (constrained decoding) only when the schema meets its rules, else best effort.
+        body["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": schema_name, "schema": schema, "strict": strict_ok(schema)}}
+    else:
+        body["tools"] = [{
             "type": "function",
             "function": {
                 "name": schema_name,
                 "description": "Return the answer in this structure.",
                 "parameters": schema,
             },
-        }],
-        "tool_choice": {"type": "function", "function": {"name": schema_name}},
-    }
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        }]
+        body["tool_choice"] = {"type": "function", "function": {"name": schema_name}}
+    headers = {"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"}
     return Request(GROQ_ENDPOINT, headers, body)
 
 
+def strict_ok(schema: dict[str, Any]) -> bool:
+    """True when every object in the schema lists all its properties as required and allows no others, which strict
+    Structured Outputs need."""
+    if schema.get("type") == "object" or "properties" in schema:
+        props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is not False or set(schema.get("required") or []) != set(props):
+            return False
+        return all(strict_ok(p) for p in props.values())
+    if "items" in schema:
+        return strict_ok(schema["items"])
+    return True
+
+
 def _groq_parse(payload: dict[str, Any], tool_name: str) -> dict[str, Any]:
+    """The forced tool call's arguments or, failing that (schema mode, or gpt-oss answering in text), a JSON object in
+    the message content."""
     seen: list[str] = []
     for choice in payload.get("choices", []):
-        for call in choice.get("message", {}).get("tool_calls") or []:
+        message = choice.get("message", {})
+        for call in message.get("tool_calls") or []:
             fn = call.get("function", {})
             seen.append(str(fn.get("name")))
             if fn.get("name") == tool_name:
                 args = json.loads(fn.get("arguments") or "{}")
                 if isinstance(args, dict):
                     return args
+        try:
+            content = json.loads(message.get("content") or "")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(content, dict) and not seen:
+            return content
     # Tool names only: never the content, which may echo the prompt.
     raise LlmError(f"no tool call for {tool_name} in response (got {seen or 'text only'})")
 
@@ -257,7 +284,8 @@ def complete_json(
         raise LlmError(f"unknown LLM_PROVIDER {provider!r}; use one of {sorted(PROVIDERS)}")
     if not model:
         raise LlmError("model not set (LLM_MODEL_HEAVY / LLM_MODEL_LIGHT)")
-    with timed("llm_call", **context_fields(), provider=provider, model=model) as line:
+    mode = {"json_mode": settings.groq_json_mode} if provider == "groq" else {}
+    with timed("llm_call", **context_fields(), provider=provider, model=model, **mode) as line:
         line.update(llm_cache_hit=False, input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0,
                     truncated=False, retries=0, throttled=0, cost_usd=0.0)
         return _complete(db, settings, provider, model, system, user, schema_name, schema, max_completion_tokens,

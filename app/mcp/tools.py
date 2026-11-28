@@ -3,6 +3,7 @@
 - Graph access is a named template only (graph_store.TEMPLATES). No Cypher comes from the caller.
 - Screening takes a case token (PARTY_001), never a name, and returns no names.
 - Case queries go through a validated QuerySpec.
+- Counterparties (who sent or received money) read Postgres through services/flows.py.
 A call made for a case writes a case_events row (node "mcp", kind = tool name, a hash of the arguments). Every call
 writes one mcp_call telemetry line; a refused call has status=error and error_type=Refused.
 """
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Alert, Case, CaseEvent, Party, TriageScore
 from app.db.session import SessionLocal
 from app.schemas.query import QuerySpec
-from app.services import case_query, graph_store, sanctions
+from app.services import case_query, flows, graph_store, sanctions
 from app.services.audit import write_event
 from app.services.telemetry import timed
 
@@ -85,6 +86,25 @@ def graph_template(name: str, account_id: str, start: str, end: str, case_id: in
                 _case(db, case_id)
                 _audit(db, case_id, "graph_template", {"name": name, **params})
         return graph_store.run_template(name, **params)
+
+
+def counterparties(account_id: str, start: str, end: str, case_id: int | None = None) -> dict[str, Any]:
+    """Who sent money to the account and who received money from it in a window of at most 7 days (Postgres)."""
+    with timed("mcp_call", tool="counterparties", case_id=case_id) as line:
+        if not ACCOUNT_RE.match(account_id):
+            line["refused"] = "account_id"
+            raise Refused("account_id must be 1 to 64 letters, digits, '_' or '-'")
+        line["refused"] = "time"
+        s, e = _timestamp(start, "start"), _timestamp(end, "end")
+        if not timedelta(0) < e - s <= MAX_WINDOW:
+            line["refused"] = "window"
+            raise Refused("the window must be positive and at most 7 days")
+        del line["refused"]
+        with SessionLocal() as db:
+            if case_id is not None:
+                _case(db, case_id)
+                _audit(db, case_id, "counterparties", {"acct": account_id, "start": s.isoformat(), "end": e.isoformat()})
+            return flows.counterparties(db, account_id, s, e)
 
 
 def screen_party(case_id: int, party_token: str) -> dict[str, Any]:

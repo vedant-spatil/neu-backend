@@ -2,6 +2,7 @@
 in state["failures"] and the branch is marked failed; nothing is skipped silently (plan section 4)."""
 
 import json
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
@@ -17,6 +18,7 @@ from app.orchestration.prompts import (
     SAR_REVISE_SYSTEM,
     SAR_SCHEMA,
     SAR_SYSTEM,
+    TYPOLOGY_NAMES,
 )
 from app.services import graph_store, llm, media, pii, policy, sanctions, typology_judge
 from app.services.audit import write_event
@@ -296,27 +298,57 @@ def report_writer(db: Session, state: dict[str, Any]) -> dict[str, Any]:
     return {"sar_draft": draft, "sar_dropped_ids": dropped}
 
 
-def sar_critic(db: Session, state: dict[str, Any]) -> dict[str, Any]:
-    """Checks the SAR draft (phase 1.5). In code: cited IDs are in the case, and IDs the writer gave that were not are
-    counted. The light model lists narrative claims the evidence does not support. Off with SAR_CRITIC_ENABLED=false."""
-    draft = state.get("sar_draft")
-    if not draft or not get_settings().sar_critic_enabled:
-        return {"sar_review": {"ran": False, "findings": []}}
-    allowed = _evidence_ids(state)
+SAR_MAX_WORDS = 250  # as SAR_SYSTEM asks
+PARTY_TOKEN = re.compile(r"PARTY_\d{3}")
+
+
+def _sar_code_findings(state: dict[str, Any], draft: dict[str, Any], token_of: dict[str, str]) -> list[dict[str, Any]]:
+    """The critic's checks that need no LLM: cited IDs in the case, IDs the writer gave that were not, the word limit,
+    typologies named but not proposed, and party tokens not on the case."""
     findings: list[dict[str, Any]] = []
+    allowed = _evidence_ids(state)
     invalid = [i for i in draft.get("cited_txn_ids", []) if i not in allowed]
     if invalid:
         findings.append({"kind": "invalid_citation", "detail": f"{len(invalid)} cited ID(s) not in the case"})
     if state.get("sar_dropped_ids"):
         findings.append({"kind": "dropped_citation",
                          "detail": f"the writer cited {state['sar_dropped_ids']} ID(s) not in the case; removed"})
+    narrative = str(draft.get("narrative") or "")
+    words = len(narrative.split())
+    if words > SAR_MAX_WORDS:
+        findings.append({"kind": "too_long", "detail": f"{words} words; the limit is {SAR_MAX_WORDS}"})
+    proposed = {t["name"] for t in state.get("typologies") or []}
+    text = narrative.lower()
+    named = [n for n in TYPOLOGY_NAMES if n not in proposed
+             and any(form in text for form in {n, n.replace("_", " "), n.replace("_", "-")})]
+    if named:
+        findings.append({"kind": "typology_not_proposed", "detail": ", ".join(named)})
+    unknown = sorted(set(PARTY_TOKEN.findall(narrative)) - set(token_of.values()))
+    if unknown:
+        findings.append({"kind": "unknown_party", "detail": ", ".join(unknown)})
+    return findings
+
+
+def sar_critic(db: Session, state: dict[str, Any]) -> dict[str, Any]:
+    """Checks the SAR draft (phase 1.5). The checks in code run first (_sar_code_findings); the light model then lists
+    narrative claims the evidence does not support. With SAR_CRITIC_GATED the model runs only when a code check failed,
+    which saves its call on clean drafts. Off with SAR_CRITIC_ENABLED=false."""
+    s = get_settings()
+    draft = state.get("sar_draft")
+    if not draft or not s.sar_critic_enabled:
+        return {"sar_review": {"ran": False, "findings": []}}
     _parties_by_acct, token_of = _parties(db, state)
+    findings = _sar_code_findings(state, draft, token_of)
+    if s.sar_critic_gated and not findings:
+        write_event(db, state["case_id"], "sar_critic", "done",
+                    {"findings": 0, "unsupported": 0, "llm_error": False, "llm_skipped": True})
+        return {"sar_review": {"ran": True, "findings": [], "llm_error": False, "revised": False, "llm_skipped": True}}
     user = _prompt({"narrative": draft.get("narrative", ""), "activity": draft.get("activity"),
                     "cited_transactions": _txn_table(_txn_rows(db, list(draft.get("cited_txn_ids", [])))),
                     "evidence": _sar_evidence(db, state, token_of)})
     llm_error = False
     try:
-        out = llm.complete_json(db, model=get_settings().llm_model_light, system=SAR_CRITIC_SYSTEM, user=user,
+        out = llm.complete_json(db, model=s.llm_model_light, system=SAR_CRITIC_SYSTEM, user=user,
                                 schema_name="sar_review", schema=SAR_CRITIC_SCHEMA,
                                 max_completion_tokens=LIGHT_MAX_TOKENS)
         findings += [{"kind": "unsupported_claim", "claim": str(c.get("claim", ""))[:300],
@@ -326,7 +358,7 @@ def sar_critic(db: Session, state: dict[str, Any]) -> dict[str, Any]:
     review = {"ran": True, "findings": findings, "llm_error": llm_error, "revised": False}
     write_event(db, state["case_id"], "sar_critic", "done",
                 {"findings": len(findings), "unsupported": sum(f["kind"] == "unsupported_claim" for f in findings),
-                 "llm_error": llm_error})
+                 "llm_error": llm_error, "llm_skipped": False})
     return {"sar_review": review}
 
 
