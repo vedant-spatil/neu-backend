@@ -37,6 +37,27 @@ def check_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any
     return dict(out)
 
 
+def value_spread(rows: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per typology and check: the measured values on laundering cases, and min / median / max on the others. Needs
+    judge events that record values (written since the values field was added)."""
+    seen: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(lambda: {"laundering": [], "other": []})
+    for r in rows:
+        side = "laundering" if r["is_laundering"] else "other"
+        for typology, values in (r.get("values") or {}).items():
+            for check, v in values.items():
+                if isinstance(v, int | float):
+                    seen[(typology, check)][side].append(float(v))
+    out: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for (typology, check), sides in seen.items():
+        other = sorted(sides["other"])
+        out[typology][check] = {
+            "laundering": sorted(sides["laundering"]),
+            "other": None if not other else {"min": other[0], "median": other[len(other) // 2], "max": other[-1],
+                                             "cases": len(other)},
+        }
+    return dict(out)
+
+
 def blocking(rows: list[dict[str, Any]]) -> dict[int, dict[str, list[str]]]:
     """For each laundering case: per typology, the checks that were not met."""
     return {r["case_id"]: {t: [c for c, res in checks.items() if res != "met"] for t, checks in r["checks"].items()}
@@ -63,7 +84,8 @@ def load(case_ids: list[int] | None) -> list[dict[str, Any]]:
             case = db.get(Case, case_id)
             alert = db.get(Alert, case.alert_id) if case is not None else None
             rows.append({"case_id": case_id, "is_laundering": bool(alert and alert.is_laundering),
-                         "names": payload.get("names", []), "checks": payload["checks"]})
+                         "names": payload.get("names", []), "checks": payload["checks"],
+                         "values": payload.get("values", {})})
     return rows
 
 
@@ -74,21 +96,29 @@ def main() -> None:
     out_dir = get_settings().eval_dir / "llm_baseline"
     ids = None if args.all else [int(x) for x in (out_dir / "cases.txt").read_text().split()]
     rows = load(ids)
-    rates, blocked = check_rates(rows), blocking(rows)
+    rates, blocked, spread = check_rates(rows), blocking(rows), value_spread(rows)
     print(f"{len(rows)} cases with judge results ({sum(r['is_laundering'] for r in rows)} laundering)\n")
     print(f"{'typology / check':40} {'laundering met':>16} {'other met':>12}")
     for typology, checks in sorted(rates.items()):
         for check, cell in checks.items():
             lm, om = cell["laundering"], cell["other"]
             print(f"{typology + ' / ' + check:40} {lm['met']:>7}/{lm['cases']:<8} {om['met']:>5}/{om['cases']:<6}")
+    if spread:
+        print(f"\n{'measured values':40} {'laundering':>20} {'other min / median / max':>28}")
+        for typology, checks in sorted(spread.items()):
+            for check, cell in checks.items():
+                lv = ", ".join(f"{v:g}" for v in cell["laundering"]) or "-"
+                o = cell["other"]
+                ov = f"{o['min']:g} / {o['median']:g} / {o['max']:g}" if o else "-"
+                print(f"{typology + ' / ' + check:40} {lv:>20} {ov:>28}")
     print("\nchecks not met on laundering cases:")
     for case_id, per in blocked.items():
         print(f"  case {case_id}:")
         for typology, failed in per.items():
             print(f"    {typology:16} {', '.join(failed) or '(all met)'}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "typology_checks.json").write_text(json.dumps({"rates": rates, "laundering_blocked": blocked,
-                                                              "cases": rows}, indent=2))
+    (out_dir / "typology_checks.json").write_text(json.dumps({"rates": rates, "values": spread,
+                                                              "laundering_blocked": blocked, "cases": rows}, indent=2))
     print(f"\nwrote {out_dir / 'typology_checks.json'}")
 
 

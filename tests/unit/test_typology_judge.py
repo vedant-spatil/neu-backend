@@ -100,6 +100,14 @@ def test_llm_check_only_asked_when_code_checks_pass_and_cites_known_ids():
     assert 999 not in out["evidence_txn_ids"] and 10 in out["evidence_txn_ids"]
 
 
+def test_funnel_needs_many_senders_but_not_onward_movement():
+    many_in = [_t(10 + i, f"A{i}", SUBJECT, 1_000) for i in range(10)]
+    out = tj.evaluate(_spec("funnel"), _ev(many_in, rules=["R3_fan_in"]), _never)
+    assert out["proposed"]  # a fan-in sink that keeps the money (laundering case 199) is still a funnel
+    assert "moved_on" not in out["met_checks"]
+    assert not tj.evaluate(_spec("funnel"), _ev(many_in[:3], rules=["R3_fan_in"]), _never)["proposed"]
+
+
 def test_run_proposes_in_confidence_order_and_records_every_check(monkeypatch):
     ev = _ev([_t(10, "A", SUBJECT, 1_000), _t(11, SUBJECT, "B", 1_000, hours=2)],
              rules=["R4_pass_through"], cycles=[{"txn_ids": [10, 11]}])
@@ -109,4 +117,5 @@ def test_run_proposes_in_confidence_order_and_records_every_check(monkeypatch):
     assert j.proposed[0]["confidence"] >= j.proposed[-1]["confidence"]
     assert {"pass_through", "round_trip"} <= set(j.event["names"])
     assert set(j.event["checks"]) == set(TYPOLOGY_NAMES)
+    assert j.event["values"]["pass_through"]["same_amount_out"] == 1.0  # measured values are recorded too
     assert set(j.proposed[0]) == {"name", "confidence", "evidence_txn_ids", "met_checks"}

@@ -12,9 +12,9 @@ from app.services import observability as obs
 
 RESULTS = {
     "llm_agents": [
-        {"agent": "report_writer", "calls": "20", "input": "32000", "output": "25000", "cost": "0.0198", "p95": "4000",
+        {"agent": "report_writer", "calls": "20", "tok_in":"32000", "tok_out":"25000", "usd":"0.0198", "p95": "4000",
          "throttled": "3", "retries": "4"},
-        {"agent": "typology", "calls": "20", "input": "28000", "output": "15000", "cost": "0.0066", "p95": "1500",
+        {"agent": "typology", "calls": "20", "tok_in":"28000", "tok_out":"15000", "usd":"0.0066", "p95": "1500",
          "throttled": "0", "retries": "5"},
     ],
     "llm_agent_errors": [{"agent": "report_writer", "errors": "2"}],
@@ -23,10 +23,10 @@ RESULTS = {
         {"agent": "typology", "llm_cache_hit": "0", "truncated": "1", "calls": "1"},
         {"agent": "report_writer", "llm_cache_hit": "false", "truncated": "false", "calls": "20"},
     ],
-    "llm_models": [{"model": "openai/gpt-oss-120b", "calls": "20", "input": "32000", "output": "25000", "cost": "0.0198"}],
-    "llm_cases": [{"case_id": "3", "input": "3000", "output": "2000", "cost": "0.0013", "calls": "2"},
-                  {"case_id": "4", "input": "2000", "output": "1000", "cost": "0.0009", "calls": "2"}],
-    "llm_trend": [{"bin(1h)": "2026-11-28 10:00:00.000", "input": "100", "output": "50", "cost": "0.0001"}],
+    "llm_models": [{"model": "openai/gpt-oss-120b", "calls": "20", "tok_in":"32000", "tok_out":"25000", "usd":"0.0198"}],
+    "llm_cases": [{"case_id": "3", "tok_in":"3000", "tok_out":"2000", "usd":"0.0013", "calls": "2"},
+                  {"case_id": "4", "tok_in":"2000", "tok_out":"1000", "usd":"0.0009", "calls": "2"}],
+    "llm_trend": [{"bin(1h)": "2026-11-28 10:00:00.000", "tok_in":"100", "tok_out":"50", "usd":"0.0001"}],
     "mcp_tools": [{"tool": "graph_template", "calls": "6", "p95": "900"}],
     "mcp_errors": [{"tool": "graph_template", "errors": "1"}],
     "ask": [{"questions": "3", "tools": "2.0", "p95": "8000"}],
@@ -81,6 +81,13 @@ def test_several_log_groups_and_trend_bins():
     assert seen["groups"] == ["/a", "/b"]
 
 
+def test_llm_queries_avoid_the_aliases_logs_insights_rejected():
+    import re
+
+    for name, q in obs.queries(24).items():
+        assert not re.search(r"\bas (input|output|cost)\b", q), name
+
+
 def test_a_malformed_query_skips_only_its_panel():
     from botocore.exceptions import ClientError
 
@@ -100,8 +107,8 @@ def test_a_malformed_query_skips_only_its_panel():
 
 
 def test_trend_reads_the_unaliased_bin_and_sorts_by_time():
-    rows = [{"bin(1h)": "2026-11-28 11:00:00.000", "input": "5", "output": "1", "cost": "0"},
-            {"bin(1h)": "2026-11-28 10:00:00.000", "input": "9", "output": "2", "cost": "0"}]
+    rows = [{"bin(1h)": "2026-11-28 11:00:00.000", "tok_in":"5", "tok_out":"1", "usd":"0"},
+            {"bin(1h)": "2026-11-28 10:00:00.000", "tok_in":"9", "tok_out":"2", "usd":"0"}]
     trend = obs.build_summary({"llm_trend": rows}, 24)["llm_trend"]
     assert [t["input_tokens"] for t in trend] == [9, 5] and trend[0]["time"].startswith("2026-11-28 10")
     assert " as " not in obs.queries(24)["llm_trend"].split("by bin")[1]

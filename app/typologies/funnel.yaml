@@ -9,10 +9,13 @@ checks:
     op: ">="
     value: 10
   - id: moved_on
-    description: At least half of what came in was sent out again in the window.
+    description: >-
+      At least half of what came in was sent out again in the window. Supporting only: in the IBM data a fan-in sink
+      often keeps the money (laundering case 199 met many_sources and R3 but not this).
     metric: pass_through_ratio
     op: ">="
     value: 0.5
+    required: false
   - id: rule_r3
     metric: rule_fired
     params: {rule: R3_fan_in}

@@ -28,6 +28,8 @@ POLL_TIMEOUT_S = 10.0
 WINDOWS_H = (24, 168)
 _cache: dict[int, tuple[float, dict[str, Any]]] = {}
 
+RECENT_MAX = 100  # recent case runs returned; the page shows them 10 at a time
+
 # Logs Insights queries, one per panel. Each returns a small result set.
 QUERIES = {
     "runs": 'filter event = "case_run" | stats count(*) as runs, pct(duration_ms, 95) as p95',
@@ -36,18 +38,19 @@ QUERIES = {
              '| sort count desc | limit 50',
     "node_errors": 'filter event = "node" and status = "error" | stats count(*) as errors by node | limit 50',
     "error_types": 'filter status = "error" | stats count(*) as count by error_type | sort count desc | limit 20',
-    "recent": 'filter event = "case_run" | sort @timestamp desc | limit 25 '
+    "recent": f'filter event = "case_run" | sort @timestamp desc | limit {RECENT_MAX} '
               '| fields @timestamp, case_id, attempt, status, duration_ms',
-    "llm_agents": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as input, '
-                  'sum(output_tokens) as output, sum(cost_usd) as cost, pct(duration_ms, 95) as p95, '
-                  'sum(throttled) as throttled, sum(retries) as retries by agent | sort input desc | limit 50',
+    # Aliases avoid "input", "output" and "cost": Logs Insights rejected the queries that used them as malformed.
+    "llm_agents": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as tok_in, '
+                  'sum(output_tokens) as tok_out, sum(cost_usd) as usd, pct(duration_ms, 95) as p95, '
+                  'sum(throttled) as throttled, sum(retries) as retries by agent | sort tok_in desc | limit 50',
     "llm_agent_errors": 'filter event = "llm_call" and status = "error" | stats count(*) as errors by agent | limit 50',
     "llm_flags": 'filter event = "llm_call" | stats count(*) as calls by agent, llm_cache_hit, truncated | limit 200',
-    "llm_models": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as input, '
-                  'sum(output_tokens) as output, sum(cost_usd) as cost by model | sort cost desc | limit 20',
-    "llm_cases": 'filter event = "llm_call" and ispresent(case_id) | stats sum(input_tokens) as input, '
-                 'sum(output_tokens) as output, sum(cost_usd) as cost, count(*) as calls by case_id '
-                 '| sort cost desc | limit 1000',
+    "llm_models": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as tok_in, '
+                  'sum(output_tokens) as tok_out, sum(cost_usd) as usd by model | sort usd desc | limit 20',
+    "llm_cases": 'filter event = "llm_call" and ispresent(case_id) | stats sum(input_tokens) as tok_in, '
+                 'sum(output_tokens) as tok_out, sum(cost_usd) as usd, count(*) as calls by case_id '
+                 '| sort usd desc | limit 1000',
     "mcp_tools": 'filter event = "mcp_call" | stats count(*) as calls, pct(duration_ms, 95) as p95 by tool '
                  '| sort calls desc | limit 20',
     "mcp_errors": 'filter event = "mcp_call" and status = "error" | stats count(*) as errors by tool | limit 20',
@@ -61,8 +64,8 @@ def queries(hours: int) -> dict[str, str]:
     """QUERIES plus the token trend, binned by hour for a day and by 6 hours for a week. The bin is not aliased (Logs
     Insights names the field "bin(1h)"); build_llm reads it and sorts the rows by time."""
     step = "1h" if hours <= 24 else "6h"
-    return {**QUERIES, "llm_trend": f'filter event = "llm_call" | stats sum(input_tokens) as input, '
-                                    f'sum(output_tokens) as output, sum(cost_usd) as cost by bin({step})'}
+    return {**QUERIES, "llm_trend": f'filter event = "llm_call" | stats sum(input_tokens) as tok_in, '
+                                    f'sum(output_tokens) as tok_out, sum(cost_usd) as usd by bin({step})'}
 
 
 def _bin_time(row: dict[str, str]) -> str:
@@ -123,8 +126,8 @@ def build_llm(results: dict[str, list[dict[str, str]]], hours: int, daily_budget
         if _truthy(r.get("truncated")):
             truncated[agent] = truncated.get(agent, 0) + n
     agents: list[dict[str, Any]] = [
-        {"agent": r.get("agent") or "unknown", "calls": _count(r.get("calls")), "input_tokens": _count(r.get("input")),
-         "output_tokens": _count(r.get("output")), "cost_usd": round(_num(r.get("cost")), 6),
+        {"agent": r.get("agent") or "unknown", "calls": _count(r.get("calls")), "input_tokens": _count(r.get("tok_in")),
+         "output_tokens": _count(r.get("tok_out")), "cost_usd": round(_num(r.get("usd")), 6),
          "p95_ms": to_number(r.get("p95")), "throttled": _count(r.get("throttled")), "retries": _count(r.get("retries")),
          "errors": errors.get(r.get("agent", ""), 0), "cache_hits": cache_hits.get(r.get("agent", ""), 0),
          "truncated": truncated.get(r.get("agent", ""), 0)}
@@ -136,8 +139,8 @@ def build_llm(results: dict[str, list[dict[str, str]]], hours: int, daily_budget
     total_tokens = total_in + total_out
     for a in agents:
         a["share"] = round((a["input_tokens"] + a["output_tokens"]) / total_tokens, 4) if total_tokens else 0.0
-    cases = [{"case_id": _count(r.get("case_id")), "tokens": _count(r.get("input")) + _count(r.get("output")),
-              "cost_usd": round(_num(r.get("cost")), 6), "calls": _count(r.get("calls"))}
+    cases = [{"case_id": _count(r.get("case_id")), "tokens": _count(r.get("tok_in")) + _count(r.get("tok_out")),
+              "cost_usd": round(_num(r.get("usd")), 6), "calls": _count(r.get("calls"))}
              for r in results.get("llm_cases", []) if r.get("case_id")]
     per_case = [float(c["tokens"]) for c in cases]
     cost = round(sum(a["cost_usd"] for a in agents), 6)
@@ -165,10 +168,10 @@ def build_llm(results: dict[str, list[dict[str, str]]], hours: int, daily_budget
         "llm": llm,
         "llm_agents": agents,
         "llm_models": [{"model": r.get("model") or "unknown", "calls": _count(r.get("calls")),
-                        "input_tokens": _count(r.get("input")), "output_tokens": _count(r.get("output")),
-                        "cost_usd": round(_num(r.get("cost")), 6)} for r in results.get("llm_models", [])],
-        "llm_trend": [{"time": _bin_time(r), "input_tokens": _count(r.get("input")),
-                       "output_tokens": _count(r.get("output")), "cost_usd": round(_num(r.get("cost")), 6)}
+                        "input_tokens": _count(r.get("tok_in")), "output_tokens": _count(r.get("tok_out")),
+                        "cost_usd": round(_num(r.get("usd")), 6)} for r in results.get("llm_models", [])],
+        "llm_trend": [{"time": _bin_time(r), "input_tokens": _count(r.get("tok_in")),
+                       "output_tokens": _count(r.get("tok_out")), "cost_usd": round(_num(r.get("usd")), 6)}
                       for r in sorted(results.get("llm_trend", []), key=_bin_time)],
         "top_cases": sorted(cases, key=lambda c: (-c["tokens"], c["case_id"]))[:TOP_CASES],
         "mcp_tools": [{"tool": r.get("tool") or "unknown", "calls": _count(r.get("calls")),
@@ -222,7 +225,7 @@ def build_summary(results: dict[str, list[dict[str, str]]], hours: int, daily_bu
                 "status": r.get("status", ""),
                 "duration_ms": to_number(r.get("duration_ms")),
             }
-            for r in results.get("recent", [])
+            for r in results.get("recent", [])[:RECENT_MAX]
         ],
     }
 
