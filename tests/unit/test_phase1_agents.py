@@ -251,6 +251,19 @@ def test_ask_refuses_accounts_outside_the_case(monkeypatch):
     assert "error" in out
 
 
+def test_ask_flags_an_answer_when_every_tool_failed(monkeypatch, ask_case):
+    case, db, _audit = ask_case
+    _settings(monkeypatch, ask_max_tool_calls=3)
+    steps = iter([
+        {"action": "call_tool", "tool": "graph_template", "args": {"name": "nope", "account_id": "S"},
+         "answer": "", "cited_txn_ids": []},
+        {"action": "answer", "tool": "none", "args": {}, "answer": "PARTY_002 received funds.", "cited_txn_ids": []},
+    ])
+    out = ask.ask(db, case, "who received funds?", complete=lambda _db, **_k: next(steps))  # type: ignore[arg-type]
+    assert out.tool_calls[0]["ok"] is False
+    assert out.answer == f"{ask.ALL_TOOLS_FAILED} PARTY_002 received funds."
+
+
 def test_ask_stops_after_the_tool_budget(monkeypatch, ask_case):
     case, db, _audit = ask_case
     _settings(monkeypatch, ask_max_tool_calls=2)

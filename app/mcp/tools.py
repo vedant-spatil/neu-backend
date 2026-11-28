@@ -10,7 +10,7 @@ writes one mcp_call telemetry line; a refused call has status=error and error_ty
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -49,22 +49,36 @@ def _audit(db: Session, case_id: int, tool: str, args: dict[str, Any]) -> None:
     write_event(db, case_id, "mcp", tool, {"args_sha256": digest})
 
 
+# Dashes models write in place of "-" (gpt-oss often writes U+2011, the non-breaking hyphen).
+DASHES = str.maketrans({c: "-" for c in "‐‑‒–—―−"})
+
+
 def _timestamp(value: str, field: str) -> datetime:
+    """ISO 8601, read leniently: odd dashes, "2022-09-01 T00:00" and a trailing Z are accepted. A zoned time is
+    turned into naive UTC, as Neo4j reads a naive one, so a zoned and a naive bound can be compared."""
+    text = str(value).translate(DASHES).strip().replace(" T", "T")
     try:
-        return datetime.fromisoformat(value)
+        ts = datetime.fromisoformat(text)
     except ValueError:
-        raise Refused(f"{field} must be an ISO 8601 timestamp") from None
+        raise Refused(f"{field} must be an ISO 8601 timestamp such as 2022-09-01T00:00:00") from None
+    return ts if ts.tzinfo is None else ts.astimezone(UTC).replace(tzinfo=None)
 
 
 def graph_template(name: str, account_id: str, start: str, end: str, case_id: int | None = None) -> list[dict[str, Any]]:
-    with timed("mcp_call", tool="graph_template", case_id=case_id):
+    with timed("mcp_call", tool="graph_template", case_id=case_id) as line:
+        # "refused" names the check that failed (a fixed word, never the caller's value).
         if name not in graph_store.TEMPLATES:
+            line["refused"] = "name"
             raise Refused(f"unknown template {name!r}; use one of {sorted(graph_store.TEMPLATES)}")
         if not ACCOUNT_RE.match(account_id):
+            line["refused"] = "account_id"
             raise Refused("account_id must be 1 to 64 letters, digits, '_' or '-'")
+        line["refused"] = "time"
         s, e = _timestamp(start, "start"), _timestamp(end, "end")
         if not timedelta(0) < e - s <= MAX_WINDOW:
+            line["refused"] = "window"
             raise Refused("the window must be positive and at most 7 days")
+        del line["refused"]
         params = {"acct": account_id, "start": s.isoformat(), "end": e.isoformat(), **TEMPLATE_PARAMS[name]}
         if case_id is not None:
             with SessionLocal() as db:
