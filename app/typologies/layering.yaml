@@ -17,7 +17,10 @@ checks:
     op: ">="
     value: 3
   - id: amount_kept_moving
-    description: Out over in between 0.8 and 1.2, so the hub passes the money on rather than keeping it.
+    description: >-
+      USD out over USD in between 0.5 and 3.0 in the window: the hub passes on about what it gathers. Set from the
+      2026-11-28 baseline set: laundering hub (case 14) 1.99; the 17 non-laundering R7 hubs 0.16, then 3.6 to 2,279
+      (they send far more than they gather). One laundering example only, so recheck on a larger set.
     metric: pass_through_ratio
     op: between
-    value: [0.8, 1.2]
+    value: [0.5, 3.0]
