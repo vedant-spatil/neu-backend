@@ -9,7 +9,7 @@ lowest case id first, so the same database gives the same set. It refuses to rep
 `run` reruns each case in this process on a new LangGraph thread, as POST /api/cases/{id}/rerun does, even when
 CASE_RUNNER=agentcore. It collects the llm_call telemetry lines and reads the typologies from the run's final state.
 --fresh skips reading llm_cache (LLM_CACHE_READ=false), so every call is paid for and counted. Without it, calls whose
-prompt has not changed are cache hits with zero tokens.
+prompt has not changed are cache hits with zero tokens. --pause N waits N seconds between cases (Groq free tier: 20).
 
 Outputs go to EVAL_DIR/llm_baseline/. Only ids, counts, costs and typology names are written.
 """
@@ -18,6 +18,7 @@ import argparse
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +138,7 @@ def select(n: int, force: bool) -> None:
     print(f"wrote {len(ids)} case ids to {path}")
 
 
-def run(label: str) -> None:
+def run(label: str, pause: float = 0.0) -> None:
     from app.db.models import Alert, Case
     from app.db.session import SessionLocal
     from app.orchestration.graph import get_graph
@@ -150,7 +151,9 @@ def run(label: str) -> None:
     logging.getLogger("neu.telemetry").addHandler(collector)
     rows: list[dict[str, Any]] = []
     try:
-        for case_id in ids:
+        for n, case_id in enumerate(ids):
+            if n and pause:
+                time.sleep(pause)  # stays under a tokens-per-minute limit such as Groq's free tier
             with SessionLocal() as db:
                 case = db.get(Case, case_id)
                 alert = db.get(Alert, case.alert_id) if case is not None else None
@@ -203,6 +206,7 @@ def main() -> None:
     p_run = sub.add_parser("run", help="rerun the fixed set and record tokens and cost")
     p_run.add_argument("--label", required=True, help="output name, for example before or after_1_0")
     p_run.add_argument("--fresh", action="store_true", help="skip reading llm_cache (LLM_CACHE_READ=false)")
+    p_run.add_argument("--pause", type=float, default=0.0, help="seconds to wait between cases")
     args = parser.parse_args()
     if args.cmd == "run" and args.fresh:
         # Set before the first get_settings() of the modules imported below.
@@ -211,7 +215,7 @@ def main() -> None:
     if args.cmd == "select":
         select(args.n, args.force)
     else:
-        run(args.label)
+        run(args.label, args.pause)
 
 
 if __name__ == "__main__":

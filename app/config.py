@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     yente_basic_user: str = ""
     yente_basic_password: str = ""
 
+    # MCP server (app/mcp/server.py, plan.md section 25 phase 1.1). The HTTP transport refuses to start without a key;
+    # callers send it as "Authorization: Bearer <key>". stdio needs no key.
+    mcp_api_key: str = ""
+
     # Disabled: Celery and Redis are commented out (see app/tasks/__init__.py).
     # redis_url: str = "redis://localhost:6379/0"
 

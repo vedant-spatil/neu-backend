@@ -169,6 +169,12 @@ def test_throttling_waits_longer_than_other_errors():
     assert llm._wait_seconds(httpx.Response(429), 0) > llm._wait_seconds(httpx.Response(503), 0)
 
 
+def test_throttling_uses_retry_after_when_numeric():
+    assert llm._wait_seconds(httpx.Response(429, headers={"retry-after": "7.5"}), 0) == 8.5
+    assert llm._wait_seconds(httpx.Response(429, headers={"retry-after": "600"}), 0) == 60.0
+    assert llm._wait_seconds(httpx.Response(429, headers={"retry-after": "soon"}), 1) == 30.0
+
+
 def test_model_not_available_fails_without_retry(monkeypatch, use_provider):
     calls = {"n": 0}
 

@@ -1,7 +1,9 @@
 """LangGraph workflow per case (plan section 4).
 
-triage -> (low risk: close) | load_counterparties -> [flow_tracer | screening | typology]
-       -> join -> report_writer -> await_human (interrupt) -> finalize
+triage -> (low risk: close) | load_counterparties -> [flow_tracer | screening]
+       -> join -> typology -> report_writer -> await_human (interrupt) -> finalize
+
+Typology runs after the join, so it sees the flow paths and screening hits (plan.md section 25, phase 1.0).
 """
 
 from collections.abc import Callable
@@ -117,10 +119,11 @@ def build_graph(checkpointer: Any):
     g.add_edge(START, "triage")
     g.add_conditional_edges("triage", _after_triage, {"close_low": "close_low", "load_counterparties": "load_counterparties"})
     g.add_edge("close_low", END)
-    for branch in ("flow_tracer", "screening", "typology"):
+    for branch in ("flow_tracer", "screening"):
         g.add_edge("load_counterparties", branch)
         g.add_edge(branch, "join")
-    g.add_edge("join", "report_writer")
+    g.add_edge("join", "typology")
+    g.add_edge("typology", "report_writer")
     g.add_edge("report_writer", "await_human")
     g.add_edge("await_human", "finalize")
     g.add_edge("finalize", END)

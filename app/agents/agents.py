@@ -192,11 +192,12 @@ def typology(db: Session, state: dict[str, Any]) -> dict[str, Any]:
     return {"typologies": clean}
 
 
-def _store_identities(db: Session, case_id: int, identities: dict[str, str]) -> None:
-    """Keeps the token -> name map encrypted on the case. Only the investigator's view decrypts it; the LLM never sees it."""
+def _store_identities(db: Session, case_id: int, identities: dict[str, str], token_accounts: dict[str, str]) -> None:
+    """Keeps the token -> name map encrypted on the case. Only the investigator's view decrypts it; the LLM never sees it.
+    token_accounts (token -> synthetic account id, no names) lets the MCP screen_party tool resolve a token."""
     case = db.get(Case, case_id)
     if case is not None:
-        case.state = {**(case.state or {}), "identity_map": encrypt_map(identities)}
+        case.state = {**(case.state or {}), "identity_map": encrypt_map(identities), "token_accounts": token_accounts}
         db.commit()
 
 
@@ -210,7 +211,8 @@ def report_writer(db: Session, state: dict[str, Any]) -> dict[str, Any]:
     }
     names = [p.name for p in parties.values()]
     token_of = {acct: f"PARTY_{i:03d}" for i, acct in enumerate([state["account_id"], *state.get("counterparties", [])], 1)}
-    _store_identities(db, state["case_id"], {token_of[acct]: p.name for acct, p in parties.items() if acct in token_of})
+    _store_identities(db, state["case_id"], {token_of[acct]: p.name for acct, p in parties.items() if acct in token_of},
+                      {token: acct for acct, token in token_of.items()})
     evidence = {
         "subject_token": token_of.get(state["account_id"]),
         "alert_ts": state["alert_ts"],
