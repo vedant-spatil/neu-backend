@@ -1,7 +1,10 @@
 """MCP server and tools (plan.md section 25, phase 1.1). No database, Neo4j or yente: those are replaced."""
 
 import asyncio
+import json
+import logging
 from contextlib import contextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -59,6 +62,22 @@ def test_unknown_template_is_refused(monkeypatch):
 def test_window_over_seven_days_is_refused():
     with pytest.raises(tools.Refused, match="7 days"):
         tools.graph_template("fan_out", "acct1", "2022-09-01T00:00:00", "2022-09-20T00:00:00")
+
+
+def test_timestamps_are_read_leniently():
+    # gpt-oss writes U+2011 hyphens and "date T time"; a zoned bound becomes naive UTC.
+    assert tools._timestamp("2022‑09‑01 T00:00:00", "start") == datetime(2022, 9, 1)
+    assert tools._timestamp("2022-09-01T05:30:00+05:30", "end") == datetime(2022, 9, 1)
+    assert tools._timestamp("2022-09-01T00:00:00Z", "end") == datetime(2022, 9, 1)
+    with pytest.raises(tools.Refused, match="ISO 8601"):
+        tools._timestamp("yesterday", "start")
+
+
+def test_refusal_names_the_check_in_telemetry(caplog):
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"), pytest.raises(tools.Refused):
+        tools.graph_template("fan_out", "acct1", "soon", "later")
+    [line] = [json.loads(r.getMessage()) for r in caplog.records if r.name == "neu.telemetry"]
+    assert line["refused"] == "time" and line["error_type"] == "Refused" and "soon" not in json.dumps(line)
 
 
 def test_template_gets_flow_tracer_thresholds_and_audit(monkeypatch, fake_db):

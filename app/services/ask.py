@@ -34,6 +34,8 @@ MAX_QUESTION_CHARS = 1000
 MAX_RESULT_ITEMS = 10
 MAX_RESULT_CHARS = 4000
 ASK_MAX_TOKENS = 1200
+# Put in front of an answer when every tool call failed: it rests on the case summary alone.
+ALL_TOOLS_FAILED = "Note: every tool call failed, so this answer uses only the case summary."
 
 
 @dataclass
@@ -154,6 +156,8 @@ def ask(db: Session, case: Case, question: str, complete: Complete | None = None
     cited = [i for i in out.get("cited_txn_ids") or [] if isinstance(i, int) and i in known]
     answer = pii.scrub_text(str(out.get("answer") or "").strip(), names) or "No answer was produced; try rewording."
     calls = [{"tool": t["tool"], "args": t["args"], "ok": "error" not in t["output"]} for t in transcript]
+    if calls and not any(c["ok"] for c in calls):
+        answer = f"{ALL_TOOLS_FAILED} {answer}"
     write_event(db, case.id, "ask", "answered", {
         "question_sha256": hashlib.sha256(question.encode()).hexdigest(), "tool_calls": len(calls), "cited": len(cited)})
     return AskResult(answer=answer, cited_txn_ids=cited, tool_calls=calls)

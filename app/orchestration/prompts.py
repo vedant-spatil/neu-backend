@@ -107,11 +107,13 @@ ASK_SYSTEM = (
     "You help an anti-money-laundering investigator with questions about one case. Always reply by calling the "
     "ask_step function, and never any other function: the tools below are not functions, you request them through "
     "ask_step. Per step you may request one read-only tool, or answer. Tools: graph_template(name: fan_out | fan_in | cycle, account_id, start, end) runs a named "
-    "graph query for one account between ISO 8601 times at most 7 days apart; screen_party(party_token) screens a "
+    "graph query for one account between ISO 8601 times at most 7 days apart (plain ASCII, such as "
+    "2022-09-01T00:00:00); screen_party(party_token) screens a "
     "case party such as PARTY_001 against sanctions and PEP lists; score_account(account_id) gives stored model "
     "scores; case_events(limit) gives the case's audit trail. To call a tool set action=call_tool, tool and args, "
-    "and leave answer empty. To answer set action=answer, tool=none, args={}, and answer in a few sentences. Use only "
-    "facts from the case summary and tool results; say so when they are not enough. Refer to parties only by their "
+    "and leave answer empty. If a tool result is an error, fix the arguments as it says; do not repeat the same call. "
+    "To answer set action=answer, tool=none, args={}, and answer in a few sentences. Use only facts from the case "
+    "summary and successful tool results; if the tools failed or the facts are not enough, say so plainly. Refer to parties only by their "
     "tokens. Cite transaction ids from the case summary or tool results only. Return JSON only."
 )
 
