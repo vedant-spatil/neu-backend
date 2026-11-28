@@ -213,7 +213,22 @@ def test_schema_mode_sends_response_format_and_reads_content(monkeypatch, caplog
     fmt = sent[0]["response_format"]["json_schema"]
     assert "tools" not in sent[0] and fmt["name"] == "typology_out" and fmt["strict"] is False  # SCHEMA is open
     assert _llm_lines(caplog)[0]["json_mode"] == "schema"
-    assert llm.strict_ok(ASK_SCHEMA) is True
+    assert llm.strict_ok(ASK_SCHEMA) is False  # args are optional: Groq rejects tool calls that leave out required ones
+    strict = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"],
+              "additionalProperties": False}
+    assert llm.strict_ok(strict) is True
+
+
+def test_tool_use_failed_logs_the_cause_only(monkeypatch, caplog):
+    _use(monkeypatch, provider="groq")
+    body = {"error": {"code": "tool_use_failed", "message": "tool call validation failed: parameters for tool "
+                      "ask_step did not match schema: missing properties: 'limit'", "failed_generation": "PARTY_001"}}
+    monkeypatch.setattr(llm, "_post", lambda _req: httpx.Response(400, json=body))
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"), pytest.raises(llm.LlmError) as exc:
+        _call(FakeSession(), model=LIGHT)
+    [line] = _llm_lines(caplog)
+    assert line["last_error"] == "tool_use_failed:schema" and line["retries"] == 2
+    assert "PARTY_001" not in json.dumps(line) and llm.error_kind(exc.value) == "bad_reply"
 
 
 def test_text_json_without_a_tool_call_is_accepted():

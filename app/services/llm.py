@@ -47,7 +47,7 @@ def error_kind(exc: LlmError) -> str:
         return "rate_limited"
     if "rejected" in text:
         return "rejected"
-    if "no tool call" in text or "no toolUse" in text:
+    if "no tool call" in text or "no toolUse" in text or "tool_use_failed" in text:
         return "bad_reply"
     return "failed"
 
@@ -324,6 +324,7 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
                     # 200 without the forced tool call: gpt-oss sometimes answers in text, or calls a tool the
                     # prompt names instead of the schema. Usually fine on the next attempt.
                     line["no_tool_call"] = line.get("no_tool_call", 0) + 1
+                    line["last_error"] = "no_tool_call"
                     last_err = exc
                     _pause(attempt, 2.0 * (attempt + 1))
                     continue
@@ -341,13 +342,16 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
                     # Usually a daily limit: waiting a minute will not clear it, so fail now.
                     raise LlmError(f"{provider} {model} rate limited ({_limit_kind(resp)}): retry after {after:.0f}s")
             if resp.status_code in (429, 500, 502, 503):
+                line["last_error"] = f"http_{resp.status_code}"
                 last_err = LlmError(f"HTTP {resp.status_code}" + (
                     f" ({_limit_kind(resp)})" if resp.status_code == 429 else ""))
                 _pause(attempt, _wait_seconds(resp, attempt))
                 continue
             if resp.status_code == 400 and "tool_use_failed" in resp.text:
-                # Groq could not parse the forced tool call. The usual cause is an answer cut off at the token limit,
-                # so the retry gets a larger budget.
+                # Groq could not use the forced tool call: its arguments did not match the schema, or the answer was
+                # cut off at the token limit, so the retry gets a larger budget. The cause is logged, never the body.
+                line["last_error"] = ("tool_use_failed:schema" if "did not match schema" in resp.text
+                                      else "tool_use_failed")
                 last_err = LlmError("tool_use_failed")
                 max_completion_tokens = int(max_completion_tokens * 1.5)
                 req = build(model, system, user, schema_name, schema, max_completion_tokens)
@@ -358,6 +362,7 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
         except LlmError:
             raise
         except (httpx.TransportError, json.JSONDecodeError) as exc:
+            line["last_error"] = type(exc).__name__
             last_err = exc
             _pause(attempt, 2.0 * (attempt + 1))
     raise LlmError(f"{provider} {model} failed after {ATTEMPTS} attempts: {type(last_err).__name__}: {last_err}")
