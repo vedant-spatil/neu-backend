@@ -2,6 +2,11 @@
 
   python -m app.evaluation.typology_checks                 # the baseline case set (EVAL_DIR/llm_baseline/cases.txt)
   python -m app.evaluation.typology_checks --all           # every case with a typology event
+  python -m app.evaluation.typology_checks --recompute     # run the judge now on the case set: no LLM, no tokens
+
+--recompute runs the current judge and YAML checks on each case's alert, with the Flow Tracer's cycle template from
+Neo4j (read-only), and without the LLM (llm checks stay unknown). It writes nothing to the cases or the audit trail,
+so thresholds can be tried without a case run or an LLM limit.
 
 Reads each case's latest typology audit event (every check's met / not_met / unknown) and the alert's laundering label.
 Prints, per typology and check, how often it was met on laundering cases and on the others, and for each laundering
@@ -89,13 +94,49 @@ def load(case_ids: list[int] | None) -> list[dict[str, Any]]:
     return rows
 
 
+def recompute(case_ids: list[int]) -> list[dict[str, Any]]:
+    """The judge's results for each case, computed now from the database and Neo4j. No LLM and no writes."""
+    from datetime import timedelta
+
+    from app.db.models import Alert, Case
+    from app.db.session import SessionLocal
+    from app.services import graph_store, typology_judge
+
+    rows: list[dict[str, Any]] = []
+    with SessionLocal() as db:
+        for case_id in case_ids:
+            case = db.get(Case, case_id)
+            alert = db.get(Alert, case.alert_id) if case is not None else None
+            if alert is None:
+                continue
+            ts = alert.ts
+            window = {"start": (ts - timedelta(hours=48)).isoformat(), "end": (ts + timedelta(hours=48)).isoformat()}
+            try:
+                paths: dict[str, Any] | None = {"cycle": graph_store.run_template("cycle", acct=alert.account_id,
+                                                                                  **window)}
+            except Exception:  # noqa: BLE001  (Neo4j down: cycle checks are unknown, as in a case run)
+                paths = None
+            state = {"account_id": alert.account_id, "alert_ts": ts.isoformat(),
+                     "alert_rules": list(alert.rules or []),
+                     "txn_ids": [int(i) for i in (alert.raw_json or {}).get("txn_ids", [])], "paths": paths}
+            j = typology_judge.run(db, state, ask_llm=lambda _c, _ev: ("unknown", []))
+            rows.append({"case_id": case_id, "is_laundering": bool(alert.is_laundering), "names": j.event["names"],
+                         "checks": j.event["checks"], "values": j.event["values"]})
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--all", action="store_true", help="every case with a typology event")
+    parser.add_argument("--recompute", action="store_true", help="run the judge now on the case set, without the LLM")
     args = parser.parse_args()
     out_dir = get_settings().eval_dir / "llm_baseline"
     ids = None if args.all else [int(x) for x in (out_dir / "cases.txt").read_text().split()]
-    rows = load(ids)
+    if args.recompute and ids is None:
+        raise SystemExit("--recompute works on the case set; drop --all")
+    rows = recompute(ids) if args.recompute and ids is not None else load(ids)
+    print("typology names: " + ", ".join(f"{r['case_id']}{'*' if r['is_laundering'] else ''}="
+                                         f"{'/'.join(r['names']) or '-'}" for r in rows) + "   (* laundering)")
     rates, blocked, spread = check_rates(rows), blocking(rows), value_spread(rows)
     print(f"{len(rows)} cases with judge results ({sum(r['is_laundering'] for r in rows)} laundering)\n")
     print(f"{'typology / check':40} {'laundering met':>16} {'other met':>12}")

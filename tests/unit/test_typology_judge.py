@@ -100,6 +100,18 @@ def test_llm_check_only_asked_when_code_checks_pass_and_cites_known_ids():
     assert 999 not in out["evidence_txn_ids"] and 10 in out["evidence_txn_ids"]
 
 
+def test_layering_band_fits_the_baseline_hubs():
+    """Laundering hub case 14 moved out 1.99x what came in; the clean R7 hubs 0.16x, or 3.6x and more."""
+    def hub(out_amount: float) -> tj.Evidence:
+        inn = [_t(10 + i, f"A{i}", SUBJECT, 1_000) for i in range(4)]
+        out = [_t(20 + i, SUBJECT, f"B{i}", out_amount / 4, hours=2) for i in range(4)]
+        return _ev(inn + out, rules=["R7_gather_scatter"])
+
+    assert tj.evaluate(_spec("layering"), hub(4_000 * 1.99), _never)["proposed"]
+    for ratio in (0.16, 3.64, 13.2):
+        assert not tj.evaluate(_spec("layering"), hub(4_000 * ratio), _never)["proposed"], ratio
+
+
 def test_funnel_needs_many_senders_but_not_onward_movement():
     many_in = [_t(10 + i, f"A{i}", SUBJECT, 1_000) for i in range(10)]
     out = tj.evaluate(_spec("funnel"), _ev(many_in, rules=["R3_fan_in"]), _never)
