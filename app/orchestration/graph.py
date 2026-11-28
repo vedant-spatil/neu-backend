@@ -21,14 +21,19 @@ from app.db.models import Case, Decision
 from app.db.session import SessionLocal
 from app.orchestration.state import CaseState
 from app.services.audit import write_event
+from app.services.telemetry import context as telemetry_context
 from app.services.telemetry import timed
 
 
 def _node(fn: Callable[[Session, dict[str, Any]], dict[str, Any]]) -> Callable[[CaseState], dict[str, Any]]:
-    """Each node gets its own DB session, so parallel branches never share one."""
+    """Each node gets its own DB session, so parallel branches never share one. The telemetry context names the agent
+    and case, so LLM calls made inside the node are labelled with them."""
 
     def run(state: CaseState) -> dict[str, Any]:
-        with timed("node", node=fn.__name__, case_id=state.get("case_id")), SessionLocal() as db:
+        case_id = state.get("case_id")
+        with timed("node", node=fn.__name__, case_id=case_id), \
+                telemetry_context(agent=fn.__name__, case_id=case_id, attempt=state.get("attempt")), \
+                SessionLocal() as db:
             return fn(db, dict(state))
 
     run.__name__ = fn.__name__

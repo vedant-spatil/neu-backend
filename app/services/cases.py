@@ -107,6 +107,7 @@ def run_case_local(case_id: int, alert_id: int, account_id: str, alert_ts: str, 
         "alert_rules": rules,
         "risk_score": risk,
         "txn_ids": txn_ids,
+        "attempt": attempt,
         "failures": [],
         "status": "open",
     }
