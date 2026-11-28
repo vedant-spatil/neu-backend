@@ -1,0 +1,23 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: layering
+description: A hub gathers money from several senders and scatters about the same amount to several receivers.
+source: FATF layering indicators; IBM AML synthetic data patterns (gather-scatter). Rule R7.
+checks:
+  - id: rule_r7
+    metric: rule_fired
+    params: {rule: R7_gather_scatter}
+    op: "=="
+    value: 1
+  - id: gathers
+    metric: distinct_sources
+    op: ">="
+    value: 3
+  - id: scatters
+    metric: distinct_targets
+    op: ">="
+    value: 3
+  - id: amount_kept_moving
+    description: Out over in between 0.8 and 1.2, so the hub passes the money on rather than keeping it.
+    metric: pass_through_ratio
+    op: between
+    value: [0.8, 1.2]

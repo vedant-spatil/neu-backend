@@ -1,6 +1,12 @@
 """The LLM baseline script's case pick and summary (plan.md section 25, phase 0). No database."""
 
-from app.evaluation.llm_baseline import case_row, pick_cases, summarize
+from app.evaluation.llm_baseline import (
+    case_row,
+    hit_daily_limit,
+    pick_cases,
+    summarize,
+    to_rerun,
+)
 
 
 def _line(agent: str, inp: int, out: int, cost: float, **extra) -> dict:
@@ -36,6 +42,17 @@ def test_case_row_and_summary():
     assert s["avg_tokens_per_case"] == 1800.0 and s["p95_tokens_per_case"] == 3600
     assert s["cost_usd"] == 0.015 and s["sar_drafted"] == 1
     assert s["typology_rate_laundering"] == 1.0 and s["typology_rate_other"] == 0.0
+
+
+def test_daily_limit_stops_but_minute_limit_does_not():
+    assert hit_daily_limit([_line("report_writer", 0, 0, 0.0, status="error", limit="TPD")])
+    assert not hit_daily_limit([_line("report_writer", 0, 0, 0.0, status="error", limit="TPM")])
+    assert not hit_daily_limit([_line("report_writer", 10, 5, 0.0, limit="TPD")])  # throttled, then worked
+
+
+def test_retry_failed_picks_errors_and_cases_not_reached():
+    previous = {"cases": [{"case_id": 1, "llm_errors": 0}, {"case_id": 2, "llm_errors": 1}]}
+    assert to_rerun(previous, [1, 2, 3]) == [2, 3]
 
 
 def test_summary_of_nothing():

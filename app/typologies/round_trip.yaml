@@ -1,0 +1,16 @@
+# Typology checks for typology_judge (plan.md section 25, phase 1.2). Hand-written; review thresholds before relying on them.
+name: round_trip
+description: Money leaves the subject and comes back to it through other accounts.
+source: FATF trade and round-tripping indicators; IBM AML synthetic data patterns (cycle). Rule R5.
+checks:
+  - id: cycle_in_window
+    description: The Flow Tracer found at least one 3- or 4-hop cycle through the subject in the window.
+    metric: cycle_count
+    op: ">="
+    value: 1
+  - id: rule_r5
+    metric: rule_fired
+    params: {rule: R5_cycle}
+    op: "=="
+    value: 1
+    required: false

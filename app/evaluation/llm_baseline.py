@@ -10,6 +10,8 @@ lowest case id first, so the same database gives the same set. It refuses to rep
 CASE_RUNNER=agentcore. It collects the llm_call telemetry lines and reads the typologies from the run's final state.
 --fresh skips reading llm_cache (LLM_CACHE_READ=false), so every call is paid for and counted. Without it, calls whose
 prompt has not changed are cache hits with zero tokens. --pause N waits N seconds between cases (Groq free tier: 20).
+The JSON is saved after every case. A daily LLM limit (TPD or RPD) stops the run; after the reset,
+`run --label <same> --fresh --retry-failed` reruns only the cases with an LLM error or not reached, and merges them.
 
 Outputs go to EVAL_DIR/llm_baseline/. Only ids, counts, costs and typology names are written.
 """
@@ -25,6 +27,7 @@ from typing import Any
 from app.config import get_settings
 
 RERUNNABLE = ("awaiting_review", "failed")
+DAILY_LIMITS = ("TPD", "RPD")  # the "limit" field of an llm_call line after a 429
 
 
 def pick_cases(candidates: list[tuple[int, bool]], n: int) -> list[int]:
@@ -138,7 +141,34 @@ def select(n: int, force: bool) -> None:
     print(f"wrote {len(ids)} case ids to {path}")
 
 
-def run(label: str, pause: float = 0.0) -> None:
+def hit_daily_limit(lines: list[dict[str, Any]]) -> bool:
+    """A failed call that hit a per-day limit: later cases would fail too, so the run stops."""
+    return any(line.get("status") == "error" and line.get("limit") in DAILY_LIMITS for line in lines)
+
+
+def to_rerun(previous: dict[str, Any], ids: list[int]) -> list[int]:
+    """--retry-failed: cases with an LLM error, and cases the earlier run never reached."""
+    done = {r["case_id"]: r for r in previous.get("cases", [])}
+    return [cid for cid in ids if cid not in done or done[cid]["llm_errors"] > 0]
+
+
+def _write(path: Path, label: str, ids: list[int], rows: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    settings = get_settings()
+    ordered = [rows[cid] for cid in ids if cid in rows]
+    result = {
+        "label": label,
+        "provider": settings.llm_provider,
+        "model_heavy": settings.llm_model_heavy,
+        "model_light": settings.llm_model_light,
+        "cache_read": settings.llm_cache_read,
+        "summary": summarize(ordered),
+        "cases": ordered,
+    }
+    path.write_text(json.dumps(result, indent=2))
+    return result
+
+
+def run(label: str, pause: float = 0.0, retry_failed: bool = False) -> None:
     from app.db.models import Alert, Case
     from app.db.session import SessionLocal
     from app.orchestration.graph import get_graph
@@ -146,12 +176,21 @@ def run(label: str, pause: float = 0.0) -> None:
     from app.services.cases import run_case_local, thread_id
 
     out = _out_dir()
+    path = out / f"{label}.json"
     ids = [int(x) for x in (out / "cases.txt").read_text().split()]
+    rows: dict[int, dict[str, Any]] = {}
+    todo = ids
+    if retry_failed:
+        if not path.exists():
+            raise SystemExit(f"{path} not found; --retry-failed adds to an earlier run with the same label")
+        previous = json.loads(path.read_text())
+        rows = {r["case_id"]: r for r in previous.get("cases", [])}
+        todo = to_rerun(previous, ids)
+        print(f"retrying {len(todo)} case(s): {todo}")
     collector = _LlmLines()
     logging.getLogger("neu.telemetry").addHandler(collector)
-    rows: list[dict[str, Any]] = []
     try:
-        for n, case_id in enumerate(ids):
+        for n, case_id in enumerate(todo):
             if n and pause:
                 time.sleep(pause)  # stays under a tokens-per-minute limit such as Groq's free tier
             with SessionLocal() as db:
@@ -176,23 +215,16 @@ def run(label: str, pause: float = 0.0) -> None:
                 after = db.get(Case, case_id)
                 status = after.status if after is not None else "missing"
             row = case_row(case_id, attempt, laundering, status, final, lines)
-            rows.append(row)
+            rows[case_id] = row
+            _write(path, label, ids, rows)  # saved after every case, so a stop keeps what ran
             print(f"case {case_id}: {status}, {row['llm_calls']} llm calls, "
                   f"{row['input_tokens'] + row['output_tokens']} tokens, ${row['cost_usd']}", flush=True)
+            if hit_daily_limit(lines):
+                print("stopped: a daily LLM limit was hit. After it resets, run again with --retry-failed.")
+                break
     finally:
         logging.getLogger("neu.telemetry").removeHandler(collector)
-    settings = get_settings()
-    result = {
-        "label": label,
-        "provider": settings.llm_provider,
-        "model_heavy": settings.llm_model_heavy,
-        "model_light": settings.llm_model_light,
-        "cache_read": settings.llm_cache_read,
-        "summary": summarize(rows),
-        "cases": rows,
-    }
-    path = out / f"{label}.json"
-    path.write_text(json.dumps(result, indent=2))
+    result = _write(path, label, ids, rows)
     print(json.dumps(result["summary"], indent=2))
     print(f"wrote {path}")
 
@@ -207,6 +239,8 @@ def main() -> None:
     p_run.add_argument("--label", required=True, help="output name, for example before or after_1_0")
     p_run.add_argument("--fresh", action="store_true", help="skip reading llm_cache (LLM_CACHE_READ=false)")
     p_run.add_argument("--pause", type=float, default=0.0, help="seconds to wait between cases")
+    p_run.add_argument("--retry-failed", action="store_true",
+                       help="rerun only the cases of <label>.json that had an LLM error or were not reached")
     args = parser.parse_args()
     if args.cmd == "run" and args.fresh:
         # Set before the first get_settings() of the modules imported below.
@@ -215,7 +249,7 @@ def main() -> None:
     if args.cmd == "select":
         select(args.n, args.force)
     else:
-        run(args.label, args.pause)
+        run(args.label, args.pause, args.retry_failed)
 
 
 if __name__ == "__main__":

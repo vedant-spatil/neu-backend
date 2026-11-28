@@ -194,15 +194,35 @@ def _post(req: Request) -> httpx.Response:
         return client.post(req.url, headers=req.headers, content=content)
 
 
+MAX_WAIT_SECONDS = 60.0
+ATTEMPTS = 3
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    try:
+        return max(1.0, float(resp.headers["retry-after"]))
+    except (KeyError, ValueError):
+        return None
+
+
 def _wait_seconds(resp: httpx.Response, attempt: int) -> float:
     """Throttling (429) clears within about a minute on the free tier, so wait longer for it. A numeric retry-after
     header (Groq sends one) is used instead, plus one second, capped at a minute."""
     if resp.status_code == 429:
-        try:
-            return min(60.0, max(1.0, float(resp.headers["retry-after"])) + 1.0)
-        except (KeyError, ValueError):
-            return 15.0 * (attempt + 1)
+        after = _retry_after(resp)
+        return 15.0 * (attempt + 1) if after is None else min(MAX_WAIT_SECONDS, after + 1.0)
     return 2.0 * (attempt + 1)
+
+
+def _limit_kind(resp: httpx.Response) -> str:
+    """Which Groq limit a 429 hit (tokens or requests, per minute or per day), without copying the body."""
+    return next((k for k in ("TPD", "RPD", "TPM", "RPM") if f"({k})" in resp.text), "unknown")
+
+
+def _pause(attempt: int, seconds: float) -> None:
+    """Waits before the next attempt. There is none after the last one, so no wait then."""
+    if attempt < ATTEMPTS - 1:
+        time.sleep(seconds)
 
 
 def complete_json(
@@ -242,7 +262,7 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
 
     last_err: Exception | None = None
     # At most 3 provider calls per request (test_no_loops checks this bound).
-    for attempt in range(3):
+    for attempt in range(ATTEMPTS):
         line["retries"] = attempt
         try:
             resp = _post(req)
@@ -260,9 +280,15 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
                 return parsed
             if resp.status_code == 429:
                 line["throttled"] += 1
+                line["limit"] = _limit_kind(resp)
+                after = _retry_after(resp)
+                if after is not None and after > MAX_WAIT_SECONDS:
+                    # Usually a daily limit: waiting a minute will not clear it, so fail now.
+                    raise LlmError(f"{provider} {model} rate limited ({_limit_kind(resp)}): retry after {after:.0f}s")
             if resp.status_code in (429, 500, 502, 503):
-                last_err = LlmError(f"HTTP {resp.status_code}")
-                time.sleep(_wait_seconds(resp, attempt))
+                last_err = LlmError(f"HTTP {resp.status_code}" + (
+                    f" ({_limit_kind(resp)})" if resp.status_code == 429 else ""))
+                _pause(attempt, _wait_seconds(resp, attempt))
                 continue
             if resp.status_code == 400 and "tool_use_failed" in resp.text:
                 # Groq could not parse the forced tool call. The usual cause is an answer cut off at the token limit,
@@ -270,7 +296,7 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
                 last_err = LlmError("tool_use_failed")
                 max_completion_tokens = int(max_completion_tokens * 1.5)
                 req = build(model, system, user, schema_name, schema, max_completion_tokens)
-                time.sleep(2.0 * (attempt + 1))
+                _pause(attempt, 2.0 * (attempt + 1))
                 continue
             # Not retryable: bad request, bad key, or model not available to this account.
             raise LlmError(f"{provider} {model} rejected: HTTP {resp.status_code}: {resp.text[:300]}")
@@ -278,5 +304,5 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
             raise
         except (httpx.TransportError, json.JSONDecodeError) as exc:
             last_err = exc
-            time.sleep(2 * (attempt + 1))
-    raise LlmError(f"{provider} {model} failed after 3 attempts: {type(last_err).__name__}: {last_err}")
+            _pause(attempt, 2.0 * (attempt + 1))
+    raise LlmError(f"{provider} {model} failed after {ATTEMPTS} attempts: {type(last_err).__name__}: {last_err}")

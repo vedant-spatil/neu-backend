@@ -143,6 +143,34 @@ def test_throttle_then_success_counts_retries(monkeypatch, caplog):
     assert line["throttled"] == 1 and line["retries"] == 1 and line["status"] == "ok"
 
 
+def test_long_retry_after_fails_at_once(monkeypatch, caplog):
+    _use(monkeypatch, provider="groq")
+    calls: list[int] = []
+    body = "Rate limit reached for model on tokens per day (TPD): Limit 200000"
+
+    def post(_req):
+        calls.append(1)
+        return httpx.Response(429, headers={"retry-after": "431"}, text=body)
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: pytest.fail("must not wait for a daily limit"))
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"), pytest.raises(llm.LlmError, match=r"\(TPD\).*431s"):
+        _call(FakeSession(), model=LIGHT)
+    assert len(calls) == 1
+    [line] = _llm_lines(caplog)
+    assert line["throttled"] == 1 and line["status"] == "error"
+
+
+def test_no_wait_after_the_last_attempt(monkeypatch):
+    _use(monkeypatch)
+    waits: list[float] = []
+    monkeypatch.setattr(llm.time, "sleep", waits.append)
+    monkeypatch.setattr(llm, "_post", lambda _req: httpx.Response(429, headers={"retry-after": "5"}))
+    with pytest.raises(llm.LlmError, match="after 3 attempts"):
+        _call(FakeSession())
+    assert waits == [6.0, 6.0]
+
+
 def test_failure_records_class_only(monkeypatch, caplog):
     _use(monkeypatch)
     monkeypatch.setattr(llm, "_post", lambda _req: httpx.Response(503, text="down"))
