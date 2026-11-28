@@ -1,0 +1,96 @@
+"""Per-check results of the typology judge against the labels (plan.md section 25, phase 1.2).
+
+  python -m app.evaluation.typology_checks                 # the baseline case set (EVAL_DIR/llm_baseline/cases.txt)
+  python -m app.evaluation.typology_checks --all           # every case with a typology event
+
+Reads each case's latest typology audit event (every check's met / not_met / unknown) and the alert's laundering label.
+Prints, per typology and check, how often it was met on laundering cases and on the others, and for each laundering
+case which checks failed. That shows which threshold blocks a true case or lets a false one through. Writes the same as
+JSON to EVAL_DIR/llm_baseline/typology_checks.json. Only ids, check names and counts.
+"""
+
+import argparse
+import json
+from collections import defaultdict
+from typing import Any
+
+from app.config import get_settings
+
+
+def check_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+    """rows: {"case_id", "is_laundering", "checks": {typology: {check: result}}}. Per typology and check: met counts
+    and rates on laundering cases and on the others."""
+    out: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for side in ("laundering", "other"):
+        group = [r for r in rows if r["is_laundering"] == (side == "laundering")]
+        for r in group:
+            for typology, checks in r["checks"].items():
+                for check, result in checks.items():
+                    cell = out[typology].setdefault(check, {"laundering": [0, 0], "other": [0, 0]})
+                    cell[side][1] += 1
+                    cell[side][0] += result == "met"
+    for checks in out.values():
+        for cell in checks.values():
+            for side in ("laundering", "other"):
+                met, total = cell[side]
+                cell[side] = {"met": met, "cases": total, "rate": round(met / total, 3) if total else None}
+    return dict(out)
+
+
+def blocking(rows: list[dict[str, Any]]) -> dict[int, dict[str, list[str]]]:
+    """For each laundering case: per typology, the checks that were not met."""
+    return {r["case_id"]: {t: [c for c, res in checks.items() if res != "met"] for t, checks in r["checks"].items()}
+            for r in rows if r["is_laundering"]}
+
+
+def load(case_ids: list[int] | None) -> list[dict[str, Any]]:
+    from sqlalchemy import select
+
+    from app.db.models import Alert, Case, CaseEvent
+    from app.db.session import SessionLocal
+
+    rows: list[dict[str, Any]] = []
+    with SessionLocal() as db:
+        q = select(CaseEvent.case_id, CaseEvent.payload_json).where(CaseEvent.node == "typology",
+                                                                    CaseEvent.kind == "done").order_by(CaseEvent.id)
+        if case_ids is not None:
+            q = q.where(CaseEvent.case_id.in_(case_ids))
+        latest: dict[int, dict[str, Any]] = {}
+        for case_id, payload in db.execute(q):
+            if (payload or {}).get("checks"):  # judge events only, not the old LLM typology events
+                latest[case_id] = payload
+        for case_id, payload in latest.items():
+            case = db.get(Case, case_id)
+            alert = db.get(Alert, case.alert_id) if case is not None else None
+            rows.append({"case_id": case_id, "is_laundering": bool(alert and alert.is_laundering),
+                         "names": payload.get("names", []), "checks": payload["checks"]})
+    return rows
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--all", action="store_true", help="every case with a typology event")
+    args = parser.parse_args()
+    out_dir = get_settings().eval_dir / "llm_baseline"
+    ids = None if args.all else [int(x) for x in (out_dir / "cases.txt").read_text().split()]
+    rows = load(ids)
+    rates, blocked = check_rates(rows), blocking(rows)
+    print(f"{len(rows)} cases with judge results ({sum(r['is_laundering'] for r in rows)} laundering)\n")
+    print(f"{'typology / check':40} {'laundering met':>16} {'other met':>12}")
+    for typology, checks in sorted(rates.items()):
+        for check, cell in checks.items():
+            lm, om = cell["laundering"], cell["other"]
+            print(f"{typology + ' / ' + check:40} {lm['met']:>7}/{lm['cases']:<8} {om['met']:>5}/{om['cases']:<6}")
+    print("\nchecks not met on laundering cases:")
+    for case_id, per in blocked.items():
+        print(f"  case {case_id}:")
+        for typology, failed in per.items():
+            print(f"    {typology:16} {', '.join(failed) or '(all met)'}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "typology_checks.json").write_text(json.dumps({"rates": rates, "laundering_blocked": blocked,
+                                                              "cases": rows}, indent=2))
+    print(f"\nwrote {out_dir / 'typology_checks.json'}")
+
+
+if __name__ == "__main__":
+    main()
