@@ -23,7 +23,8 @@ from app.services.telemetry import timed
 log = logging.getLogger(__name__)
 
 # Hard stop on graph steps per run. The workflow is a DAG (no cycles), so a normal run
-# takes about 9 steps. A higher count means a bug, so LangGraph raises instead of looping.
+# takes about 11 steps (the parallel screen_one steps count as one). A higher count means a bug, so LangGraph raises
+# instead of looping.
 RECURSION_LIMIT = 20
 
 
@@ -98,7 +99,9 @@ def run_case_local(case_id: int, alert_id: int, account_id: str, alert_ts: str, 
                    txn_ids: list[int], attempt: int = 0) -> None:
     """The LangGraph workflow in this process. The AgentCore agent calls this too, with CASE_RUNNER=local."""
     graph = get_graph()
-    config = {"configurable": {"thread_id": thread_id(case_id, attempt)}, "recursion_limit": RECURSION_LIMIT}
+    # max_concurrency bounds the parallel step (one screen_one per party), so yente is not flooded.
+    config = {"configurable": {"thread_id": thread_id(case_id, attempt)}, "recursion_limit": RECURSION_LIMIT,
+              "max_concurrency": get_settings().fanout_concurrency}
     initial: dict[str, Any] = {
         "case_id": case_id,
         "alert_id": alert_id,

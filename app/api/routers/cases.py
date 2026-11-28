@@ -17,8 +17,9 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, db_session, require_role
 from app.db.models import Alert, Case, CaseEvent, SarDraft, Transaction, User
+from app.services import ask as ask_service
 from app.services import cases as case_service
-from app.services import membership
+from app.services import llm, membership
 from app.services.access import case_scope, get_visible_case
 from app.services.audit import write_event
 from app.services.cache import get_or_compute, invalidate
@@ -53,6 +54,18 @@ class CaseOut(BaseModel):
 def _case_out(c: Case) -> CaseOut:
     return CaseOut(id=c.id, alert_id=c.alert_id, status=c.status, risk_score=c.risk_score, assignee_id=c.assignee_id,
                    members_changed=bool((c.state or {}).get("members_changed")))
+
+
+class AskIn(BaseModel):
+    question: str = Field(min_length=3, max_length=1000)
+
+    model_config = {"extra": "forbid"}
+
+
+class AskOut(BaseModel):
+    answer: str
+    cited_txn_ids: list[int]
+    tool_calls: list[dict[str, Any]]
 
 
 class DecisionIn(BaseModel):
@@ -331,6 +344,19 @@ def assign_case(
     write_event(db, case.id, "assignment", "assigned", {"user_id": target.id})
     notify(db, target.id, "case_assigned", f"Case {case.id} was assigned to you.", link=f"/cases/{case.id}")
     return _case_out(case)
+
+
+@router.post("/cases/{case_id}/ask", response_model=AskOut)
+def ask_case(case_id: int, body: AskIn, user: User = Depends(current_user),
+             db: Session = Depends(db_session)) -> AskOut:
+    """Answers an investigator's question about the case with the read-only MCP tools (plan.md section 25, phase 1.4).
+    The answer uses party tokens; the page shows names from /identities."""
+    case = get_visible_case(db, user, case_id)
+    try:
+        result = ask_service.ask(db, case, body.question)
+    except llm.LlmError as exc:
+        raise HTTPException(status_code=502, detail="the assistant could not answer; try again shortly") from exc
+    return AskOut(answer=result.answer, cited_txn_ids=result.cited_txn_ids, tool_calls=result.tool_calls)
 
 
 @router.get("/cases/{case_id}/identities")

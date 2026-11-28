@@ -1,0 +1,47 @@
+# Policy grounding for the SAR writer (plan.md section 25, phase 1.6). Short summaries in our own words, with the public
+# source they summarise. Not quotations. A later ingest step (for example Docling over the source PDFs) can write more
+# entries in this format; keep the PDFs themselves out of git.
+- id: fincen-sar-narrative
+  typologies: [structuring, funnel, scatter_gather, layering, round_trip, pass_through, money_mule]
+  source: FinCEN, SAR Narrative Guidance Package (2003)
+  text: >-
+    A narrative should say who is involved, what activity took place, when and where it happened, why it is
+    suspicious and how it was carried out, in plain chronological order, citing amounts and dates from the records.
+- id: fincen-structuring
+  typologies: [structuring]
+  source: FinCEN, SAR Narrative Guidance Package (2003); 31 U.S.C. 5324
+  text: >-
+    Structuring is breaking cash activity into amounts below the $10,000 reporting threshold to avoid a currency
+    transaction report. Repeated cash amounts just under the threshold on the same or nearby days are the usual sign.
+- id: fincen-funnel
+  typologies: [funnel]
+  source: FinCEN Advisory FIN-2014-A005, funnel accounts
+  text: >-
+    A funnel account receives deposits from many people or places and the money is withdrawn or moved on soon after,
+    often in a different location. Many unrelated senders and fast outflow are the main signs.
+- id: fatf-layering
+  typologies: [layering, scatter_gather, pass_through]
+  source: FATF, Money Laundering and Terrorist Financing Typologies reports
+  text: >-
+    Layering moves money through several accounts or parties to hide where it came from. Signs include funds that
+    pass through intermediaries with little delay, similar amounts in and out, and no clear business reason.
+- id: ibm-aml-patterns
+  typologies: [scatter_gather, layering, round_trip, funnel]
+  source: Altman et al., Realistic Synthetic Financial Transactions for AML Models (IBM AML datasets, 2023)
+  text: >-
+    The synthetic data plants fan-out, fan-in, scatter-gather, gather-scatter, cycle, bipartite and stack patterns.
+    Scatter-gather sends from one source through several intermediaries to one sink; a cycle returns funds to the
+    starting account.
+- id: fatf-round-trip
+  typologies: [round_trip]
+  source: FATF, Trade-Based Money Laundering reports
+  text: >-
+    Round-tripping sends money out and brings it back to the same party through other accounts, so that it looks
+    like new income or investment. A closed loop of transfers within a short time is the main sign.
+- id: fatf-money-mule
+  typologies: [money_mule]
+  source: FATF, Money Laundering through Money Mules (2022); Europol EMMA
+  text: >-
+    A money mule receives money from others and passes it on, often keeping a small share. Signs include many
+    incoming payments from unrelated senders, prompt outgoing transfers of slightly smaller amounts, and activity
+    that does not match the account holder's profile.
