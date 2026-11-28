@@ -104,8 +104,9 @@ ASK_SCHEMA: dict[str, Any] = {
 }
 
 ASK_SYSTEM = (
-    "You help an anti-money-laundering investigator with questions about one case. You may call one read-only tool "
-    "per step, or answer. Tools: graph_template(name: fan_out | fan_in | cycle, account_id, start, end) runs a named "
+    "You help an anti-money-laundering investigator with questions about one case. Always reply by calling the "
+    "ask_step function, and never any other function: the tools below are not functions, you request them through "
+    "ask_step. Per step you may request one read-only tool, or answer. Tools: graph_template(name: fan_out | fan_in | cycle, account_id, start, end) runs a named "
     "graph query for one account between ISO 8601 times at most 7 days apart; screen_party(party_token) screens a "
     "case party such as PARTY_001 against sanctions and PEP lists; score_account(account_id) gives stored model "
     "scores; case_events(limit) gives the case's audit trail. To call a tool set action=call_tool, tool and args, "

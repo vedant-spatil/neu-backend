@@ -166,6 +166,33 @@ def test_error_kind_is_safe_to_show():
     assert llm.error_kind(llm.LlmError("groq m failed after 3 attempts: LlmError: HTTP 429 (TPM)")) == "rate_limited"
     assert llm.error_kind(llm.LlmError("groq m rejected: HTTP 400: bad schema")) == "rejected"
     assert llm.error_kind(llm.LlmError("groq m failed after 3 attempts: ReadTimeout")) == "failed"
+    assert llm.error_kind(llm.LlmError(
+        "groq m failed after 3 attempts: LlmError: no tool call for ask_step in response (got text only)")) == "bad_reply"
+
+
+def test_missing_tool_call_is_retried_and_tokens_summed(monkeypatch, caplog):
+    _use(monkeypatch, provider="groq")
+    wrong = httpx.Response(200, json={
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"function": {"name": "graph_template", "arguments": "{}"}}]}}],
+        "usage": {"prompt_tokens": 800, "completion_tokens": 900}})
+    answers = iter([wrong, _groq_ok()])
+    monkeypatch.setattr(llm, "_post", lambda _req: next(answers))
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"):
+        assert _call(FakeSession(), model=LIGHT) == ANSWER
+    [line] = _llm_lines(caplog)
+    assert line["status"] == "ok" and line["retries"] == 1 and line["no_tool_call"] == 1
+    assert (line["input_tokens"], line["output_tokens"]) == (1600, 1000)
+    assert line["cost_usd"] == pytest.approx((1600 * 1.0 + 1000 * 5.0) / 1_000_000)
+
+
+def test_missing_tool_call_every_time_fails_with_names_only(monkeypatch):
+    _use(monkeypatch, provider="groq")
+    text = httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "PARTY_001 ..."}}]})
+    monkeypatch.setattr(llm, "_post", lambda _req: text)
+    with pytest.raises(llm.LlmError, match=r"got text only") as exc:
+        _call(FakeSession(), model=LIGHT)
+    assert "PARTY_001" not in str(exc.value) and llm.error_kind(exc.value) == "bad_reply"
 
 
 def test_no_wait_after_the_last_attempt(monkeypatch):

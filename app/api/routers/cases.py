@@ -361,8 +361,9 @@ def ask_case(case_id: int, body: AskIn, user: User = Depends(current_user),
         log.warning("ask on case %s failed: %s", case_id, kind)
         if kind == "rate_limited":
             raise HTTPException(status_code=503, detail="The LLM provider's rate limit is reached. Try again later.") from exc
-        detail = ("The LLM provider rejected the request." if kind == "rejected"
-                  else "The assistant could not answer. Try again shortly.")
+        detail = {"rejected": "The LLM provider rejected the request.",
+                  "bad_reply": "The model did not return a usable answer. Try again or reword the question."}.get(
+            kind, "The assistant could not answer. Try again shortly.")
         raise HTTPException(status_code=502, detail=detail) from exc
     return AskOut(answer=result.answer, cited_txn_ids=result.cited_txn_ids, tool_calls=result.tool_calls)
 
