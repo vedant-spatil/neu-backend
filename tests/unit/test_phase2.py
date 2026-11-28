@@ -26,7 +26,7 @@ RESULTS = {
     "llm_models": [{"model": "openai/gpt-oss-120b", "calls": "20", "input": "32000", "output": "25000", "cost": "0.0198"}],
     "llm_cases": [{"case_id": "3", "input": "3000", "output": "2000", "cost": "0.0013", "calls": "2"},
                   {"case_id": "4", "input": "2000", "output": "1000", "cost": "0.0009", "calls": "2"}],
-    "llm_trend": [{"bucket": "2026-11-28 10:00:00.000", "input": "100", "output": "50", "cost": "0.0001"}],
+    "llm_trend": [{"bin(1h)": "2026-11-28 10:00:00.000", "input": "100", "output": "50", "cost": "0.0001"}],
     "mcp_tools": [{"tool": "graph_template", "calls": "6", "p95": "900"}],
     "mcp_errors": [{"tool": "graph_template", "errors": "1"}],
     "ask": [{"questions": "3", "tools": "2.0", "p95": "8000"}],
@@ -79,6 +79,32 @@ def test_several_log_groups_and_trend_bins():
 
     obs._run_queries(Logs(), ["/a", "/b"], 0, 10, {"x": "filter 1"})
     assert seen["groups"] == ["/a", "/b"]
+
+
+def test_a_malformed_query_skips_only_its_panel():
+    from botocore.exceptions import ClientError
+
+    class Logs:
+        def start_query(self, **kw):
+            if "bad" in kw["queryString"]:
+                raise ClientError({"Error": {"Code": "MalformedQueryException", "Message": "x"}}, "StartQuery")
+            return {"queryId": kw["queryString"]}
+
+        def get_query_results(self, queryId):
+            return {"status": "Complete", "results": [[{"field": "runs", "value": "2"}]]}
+
+    done = obs._run_queries(Logs(), ["/a"], 0, 10, {"runs": "good", "llm_trend": "bad"})
+    assert done["_skipped"] == [{"name": "llm_trend"}] and done["runs"] == [{"runs": "2"}]
+    out = obs.build_summary(done, 24)
+    assert out["skipped_panels"] == ["llm_trend"] and out["case_runs"] == 2
+
+
+def test_trend_reads_the_unaliased_bin_and_sorts_by_time():
+    rows = [{"bin(1h)": "2026-11-28 11:00:00.000", "input": "5", "output": "1", "cost": "0"},
+            {"bin(1h)": "2026-11-28 10:00:00.000", "input": "9", "output": "2", "cost": "0"}]
+    trend = obs.build_summary({"llm_trend": rows}, 24)["llm_trend"]
+    assert [t["input_tokens"] for t in trend] == [9, 5] and trend[0]["time"].startswith("2026-11-28 10")
+    assert " as " not in obs.queries(24)["llm_trend"].split("by bin")[1]
 
 
 # ---- Cost cuts ----------------------------------------------------------------------------------------------------
