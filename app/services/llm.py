@@ -40,12 +40,15 @@ class LlmError(RuntimeError):
 
 
 def error_kind(exc: LlmError) -> str:
-    """rate_limited, rejected or failed: safe to log and to show, unlike the message (which may quote the provider)."""
+    """rate_limited, rejected, bad_reply (no forced tool call) or failed: safe to log and to show, unlike the message
+    (which may quote the provider)."""
     text = str(exc)
     if "rate limited" in text or "HTTP 429" in text:
         return "rate_limited"
     if "rejected" in text:
         return "rejected"
+    if "no tool call" in text or "no toolUse" in text:
+        return "bad_reply"
     return "failed"
 
 
@@ -93,14 +96,17 @@ def _groq_request(model: str, system: str, user: str, schema_name: str, schema: 
 
 
 def _groq_parse(payload: dict[str, Any], tool_name: str) -> dict[str, Any]:
+    seen: list[str] = []
     for choice in payload.get("choices", []):
         for call in choice.get("message", {}).get("tool_calls") or []:
             fn = call.get("function", {})
+            seen.append(str(fn.get("name")))
             if fn.get("name") == tool_name:
                 args = json.loads(fn.get("arguments") or "{}")
                 if isinstance(args, dict):
                     return args
-    raise LlmError(f"no tool call for {tool_name} in response")
+    # Tool names only: never the content, which may echo the prompt.
+    raise LlmError(f"no tool call for {tool_name} in response (got {seen or 'text only'})")
 
 
 def _groq_usage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -278,10 +284,21 @@ def _complete(db: Session, settings: Any, provider: str, model: str, system: str
             resp = _post(req)
             if resp.is_success:
                 body = resp.json()
-                # Tokens are counted before parsing: a response without the tool call was still paid for.
+                # Tokens are counted before parsing, and summed over attempts: every response was paid for.
                 usage = USAGE[provider](body)
-                line.update(usage, cost_usd=_cost_usd(settings, model, usage))
-                parsed = parse(body, schema_name)
+                for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                    line[k] += usage[k]
+                line["truncated"] = usage["truncated"]
+                line["cost_usd"] = round(line["cost_usd"] + _cost_usd(settings, model, usage), 6)
+                try:
+                    parsed = parse(body, schema_name)
+                except LlmError as exc:
+                    # 200 without the forced tool call: gpt-oss sometimes answers in text, or calls a tool the
+                    # prompt names instead of the schema. Usually fine on the next attempt.
+                    line["no_tool_call"] = line.get("no_tool_call", 0) + 1
+                    last_err = exc
+                    _pause(attempt, 2.0 * (attempt + 1))
+                    continue
                 if hit is None:
                     db.add(LlmCache(key=key, response=parsed))
                 else:  # the cache was skipped (LLM_CACHE_READ=false); refresh the stored answer
