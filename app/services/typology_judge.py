@@ -6,9 +6,9 @@ Flow Tracer failed). A check with metric "llm" is a question for the light model
 code-evaluated required check of that typology is met. A typology is proposed only when all its required checks are
 met. Its evidence transaction IDs come from the checks that were met, so every cited ID exists in the case.
 
-Evidence: the alert's rules and transactions, every transaction touching the subject within 48 hours either side of
-the alert (at most MAX_TXNS), the payments sent on by the subject's receivers in that window, and the Flow Tracer's
-cycles. Account IDs are synthetic; no party name is read here.
+Evidence: the alert's rules and transactions, every USD transaction touching the subject within 48 hours either side
+of the alert (at most MAX_TXNS), the USD payments sent on by the subject's receivers in that window, and the Flow
+Tracer's cycles. USD only, like the rules. Account IDs are synthetic; no party name is read here.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ MAX_TARGETS = 50
 MAX_SECOND_HOP = 2000
 MAX_CITATIONS = 10
 LLM_TXN_ROWS = 15
+USD = "US Dollar"  # the currency name in the IBM data, as the rules use it
 CHECK_MAX_TOKENS = 1200  # gpt-oss counts its reasoning in the output, so short answers still need room
 
 Metric = Literal["rule_fired", "distinct_sources", "distinct_targets", "in_count", "out_count", "pass_through_ratio",
@@ -136,6 +137,12 @@ def _txn(t: Transaction) -> Txn:
     return Txn(t.id, t.ts, t.from_account, t.to_account, float(t.amount_paid), t.payment_format)
 
 
+def _usd() -> Any:
+    """USD to USD only, like the rules (app/ingest/alerts.py _usd): amounts in other currencies cannot be added up, so
+    sums and out/in ratios over mixed currencies would be meaningless."""
+    return (Transaction.payment_currency == USD) & (Transaction.receiving_currency == USD)
+
+
 def load_evidence(db: Session, state: dict[str, Any]) -> Evidence:
     acct = state["account_id"]
     ts = datetime.fromisoformat(state["alert_ts"])
@@ -143,14 +150,14 @@ def load_evidence(db: Session, state: dict[str, Any]) -> Evidence:
     txns = [_txn(t) for t in db.execute(
         select(Transaction)
         .where(or_(Transaction.from_account == acct, Transaction.to_account == acct),
-               Transaction.ts >= start, Transaction.ts <= end)
+               Transaction.ts >= start, Transaction.ts <= end, _usd())
         .order_by(Transaction.ts)
         .limit(MAX_TXNS)
     ).scalars()]
     targets = sorted({t.dst for t in txns if t.src == acct and t.dst != acct})[:MAX_TARGETS]
     second_hop = [_txn(t) for t in db.execute(
         select(Transaction)
-        .where(Transaction.from_account.in_(targets), Transaction.ts >= start, Transaction.ts <= end)
+        .where(Transaction.from_account.in_(targets), Transaction.ts >= start, Transaction.ts <= end, _usd())
         .order_by(Transaction.ts)
         .limit(MAX_SECOND_HOP)
     ).scalars()] if targets else []
@@ -359,5 +366,9 @@ def run(db: Session, state: dict[str, Any], ask_llm: AskLlm | None = None) -> Ju
             "llm_checks_asked": sum(1 for r in results for c in r["checks"] if c.get("asked")),
             "llm_errors": errors,
             "checks": {r["name"]: {c["id"]: c["result"] for c in r["checks"]} for r in results},
+            # The measured value of each code check (a count or a ratio, never an amount list or a name), so
+            # thresholds can be set from data (app/evaluation/typology_checks.py).
+            "values": {r["name"]: {c["id"]: c["value"] for c in r["checks"] if c["value"] is not None}
+                       for r in results},
         },
     )
