@@ -95,13 +95,14 @@ def _nullable(kind: str) -> dict[str, Any]:
     return {"type": [kind, "null"]}
 
 
-# Fixed argument fields (null when a tool does not use one) instead of an open object, so the schema also works where
-# the provider enforces it strictly (every property required, no free-form objects).
+# Named argument fields instead of an open object, none required: Groq checks a tool call against this schema and
+# rejects it (400 tool_use_failed, "missing properties") when the model leaves out fields a tool does not use. So the
+# schema is not strict-ready; schema mode sends it best effort.
 ASK_ARGS: dict[str, Any] = {
     "type": "object",
     "properties": {"name": _nullable("string"), "account_id": _nullable("string"), "start": _nullable("string"),
                    "end": _nullable("string"), "party_token": _nullable("string"), "limit": _nullable("integer")},
-    "required": ["name", "account_id", "start", "end", "party_token", "limit"],
+    "required": [],
     "additionalProperties": False,
 }
 
@@ -129,9 +130,9 @@ ASK_SYSTEM = (
     "graph_template(name: fan_out | fan_in | cycle, account_id, start, end) finds those patterns (10 or more "
     "parties, or a cycle) for one account. screen_party(party_token) screens a case party such as PARTY_001 against "
     "sanctions and PEP lists. score_account(account_id) gives stored model scores. case_events(limit) gives the "
-    "case's audit trail. To call a tool set action=call_tool, tool, and the args it uses (null for the others), and "
-    "leave answer empty. If a tool result is an error, fix the arguments as it says; do not repeat the same call. "
-    "To answer set action=answer, tool=none, every arg null, and answer in a few sentences. Use only facts from the "
+    "case's audit trail. To call a tool set action=call_tool, tool, and the args it uses, and leave answer empty. "
+    "If a tool result is an error, fix the arguments as it says; do not repeat the same call. "
+    "To answer set action=answer, tool=none, args={}, and answer in a few sentences. Use only facts from the "
     "case summary and successful tool results. When a list is cut, give the full count from the result. If the tools "
     "failed or the facts are not enough, say so plainly. Refer to parties only by their tokens or account ids. Cite "
     "transaction ids from the case summary or tool results only. Return JSON only."
