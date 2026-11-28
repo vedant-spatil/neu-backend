@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     llm_price_light_out: float = 0.0
     # False skips reading llm_cache (answers are still written), so a baseline run pays for and counts every call.
     llm_cache_read: bool = True
+    # Observability page: tokens in the last 24 hours against this budget (0 = no budget shown).
+    llm_daily_token_budget: int = 0
+    # Phase 2 cost cut: no SAR draft (no heavy call) when the case has no typology and no screening hit. The case still
+    # goes to review; the investigator closes it or reruns it.
+    sar_skip_when_empty: bool = True
 
     pii_encryption_key: str = ""
 
@@ -86,6 +91,21 @@ class Settings(BaseSettings):
     # MCP server (app/mcp/server.py, plan.md section 25 phase 1.1). The HTTP transport refuses to start without a key;
     # callers send it as "Authorization: Bearer <key>". stdio needs no key.
     mcp_api_key: str = ""
+
+    # Phase 1 agents (plan.md section 25).
+    # 1.3: at most FANOUT_MAX counterparties (most transactions first), each screened in its own parallel step;
+    # FANOUT_CONCURRENCY caps how many graph steps run at once (yente is a small container).
+    fanout_max: int = 10
+    fanout_concurrency: int = 4
+    # 1.4: tool calls per "Ask the case" question.
+    ask_max_tool_calls: int = 4
+    # 1.5: a light-model check of each SAR draft, and one heavy-model revision when it finds problems.
+    sar_critic_enabled: bool = True
+    # 1.6: policy passages (app/policy/*.yaml) given to the SAR writer for the proposed typologies.
+    policy_max_passages: int = 3
+    # 1.7: news search for business-name parties (GDELT). Off by default: it sends those names outside the backend.
+    adverse_media_enabled: bool = False
+    adverse_media_max_results: int = 5
 
     # Disabled: Celery and Redis are commented out (see app/tasks/__init__.py).
     # redis_url: str = "redis://localhost:6379/0"

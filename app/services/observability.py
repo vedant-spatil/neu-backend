@@ -1,8 +1,13 @@
-"""Case-workflow telemetry for the admin observability page (plan Part 1B).
+"""Case-workflow telemetry for the admin observability page (plan Part 1B; LLM usage: plan.md section 25, phase 2).
 
 Reads the JSON lines that app.services.telemetry writes, through CloudWatch Logs Insights. Needs
-observability_log_group; without it the summary reports that observability is not configured. Results are cached for
-60 seconds per process (a single API worker, as in services/cache.py).
+observability_log_group; without it the summary reports that observability is not configured. The setting takes
+several groups, comma-separated (the API's and the AgentCore runtime's), and every query reads all of them. Results are
+cached for 60 seconds per process (a single API worker, as in services/cache.py).
+
+LLM panels come from the llm_call lines (tokens, cost, cache hits, retries, throttling, truncation, by agent and model),
+MCP panels from mcp_call lines, and the Ask panel from ask_question lines. Boolean fields are counted with a group-by,
+since Logs Insights does not sum them.
 """
 
 from __future__ import annotations
@@ -33,7 +38,35 @@ QUERIES = {
     "error_types": 'filter status = "error" | stats count(*) as count by error_type | sort count desc | limit 20',
     "recent": 'filter event = "case_run" | sort @timestamp desc | limit 25 '
               '| fields @timestamp, case_id, attempt, status, duration_ms',
+    "llm_agents": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as input, '
+                  'sum(output_tokens) as output, sum(cost_usd) as cost, pct(duration_ms, 95) as p95, '
+                  'sum(throttled) as throttled, sum(retries) as retries by agent | sort input desc | limit 50',
+    "llm_agent_errors": 'filter event = "llm_call" and status = "error" | stats count(*) as errors by agent | limit 50',
+    "llm_flags": 'filter event = "llm_call" | stats count(*) as calls by agent, llm_cache_hit, truncated | limit 200',
+    "llm_models": 'filter event = "llm_call" | stats count(*) as calls, sum(input_tokens) as input, '
+                  'sum(output_tokens) as output, sum(cost_usd) as cost by model | sort cost desc | limit 20',
+    "llm_cases": 'filter event = "llm_call" and ispresent(case_id) | stats sum(input_tokens) as input, '
+                 'sum(output_tokens) as output, sum(cost_usd) as cost, count(*) as calls by case_id '
+                 '| sort cost desc | limit 1000',
+    "mcp_tools": 'filter event = "mcp_call" | stats count(*) as calls, pct(duration_ms, 95) as p95 by tool '
+                 '| sort calls desc | limit 20',
+    "mcp_errors": 'filter event = "mcp_call" and status = "error" | stats count(*) as errors by tool | limit 20',
+    "ask": 'filter event = "ask_question" | stats count(*) as questions, avg(tool_calls) as tools, '
+           'pct(duration_ms, 95) as p95',
 }
+TOP_CASES = 10
+
+
+def queries(hours: int) -> dict[str, str]:
+    """QUERIES plus the token trend, binned by hour for a day and by 6 hours for a week."""
+    step = "1h" if hours <= 24 else "6h"
+    return {**QUERIES, "llm_trend": f'filter event = "llm_call" | stats sum(input_tokens) as input, '
+                                    f'sum(output_tokens) as output, sum(cost_usd) as cost by bin({step}) as bucket '
+                                    f'| sort bucket asc | limit 200'}
+
+
+def log_groups(setting: str | None) -> list[str]:
+    return [g.strip() for g in (setting or "").split(",") if g.strip()]
 
 
 class ObservabilityError(Exception):
@@ -59,12 +92,105 @@ def _count(value: str | None) -> int:
     return int(number) if number is not None else 0
 
 
-def build_summary(results: dict[str, list[dict[str, str]]], hours: int) -> dict[str, Any]:
+def _num(value: str | None) -> float:
+    return to_number(value) or 0.0
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "1.0")
+
+
+def _p95(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))]
+
+
+def build_llm(results: dict[str, list[dict[str, str]]], hours: int, daily_budget: int = 0) -> dict[str, Any]:
+    """The LLM, MCP and Ask panels (plan.md section 25, phase 2). Pure, like build_summary."""
+    errors = {r.get("agent", ""): _count(r.get("errors")) for r in results.get("llm_agent_errors", [])}
+    cache_hits: dict[str, int] = {}
+    truncated: dict[str, int] = {}
+    for r in results.get("llm_flags", []):
+        agent, n = r.get("agent", ""), _count(r.get("calls"))
+        if _truthy(r.get("llm_cache_hit")):
+            cache_hits[agent] = cache_hits.get(agent, 0) + n
+        if _truthy(r.get("truncated")):
+            truncated[agent] = truncated.get(agent, 0) + n
+    agents: list[dict[str, Any]] = [
+        {"agent": r.get("agent") or "unknown", "calls": _count(r.get("calls")), "input_tokens": _count(r.get("input")),
+         "output_tokens": _count(r.get("output")), "cost_usd": round(_num(r.get("cost")), 6),
+         "p95_ms": to_number(r.get("p95")), "throttled": _count(r.get("throttled")), "retries": _count(r.get("retries")),
+         "errors": errors.get(r.get("agent", ""), 0), "cache_hits": cache_hits.get(r.get("agent", ""), 0),
+         "truncated": truncated.get(r.get("agent", ""), 0)}
+        for r in results.get("llm_agents", [])
+    ]
+    total_in = sum(a["input_tokens"] for a in agents)
+    total_out = sum(a["output_tokens"] for a in agents)
+    calls = sum(a["calls"] for a in agents)
+    total_tokens = total_in + total_out
+    for a in agents:
+        a["share"] = round((a["input_tokens"] + a["output_tokens"]) / total_tokens, 4) if total_tokens else 0.0
+    cases = [{"case_id": _count(r.get("case_id")), "tokens": _count(r.get("input")) + _count(r.get("output")),
+              "cost_usd": round(_num(r.get("cost")), 6), "calls": _count(r.get("calls"))}
+             for r in results.get("llm_cases", []) if r.get("case_id")]
+    per_case = [float(c["tokens"]) for c in cases]
+    cost = round(sum(a["cost_usd"] for a in agents), 6)
+    hits = sum(a["cache_hits"] for a in agents)
+    mcp_errors = {r.get("tool", ""): _count(r.get("errors")) for r in results.get("mcp_errors", [])}
+    ask = results.get("ask", [{}])[0] if results.get("ask") else {}
+    llm: dict[str, Any] = {
+        "calls": calls,
+        "input_tokens": total_in,
+        "output_tokens": total_out,
+        "cost_usd": cost,
+        "cache_hits": hits,
+        "cache_hit_rate": round(hits / calls, 4) if calls else None,
+        "errors": sum(a["errors"] for a in agents),
+        "throttled": sum(a["throttled"] for a in agents),
+        "truncated": sum(a["truncated"] for a in agents),
+        "cases": len(cases),
+        "tokens_per_case_avg": round(sum(per_case) / len(per_case), 1) if per_case else None,
+        "tokens_per_case_p95": _p95(per_case),
+        "cost_per_case_avg": round(sum(c["cost_usd"] for c in cases) / len(cases), 6) if cases else None,
+        "daily_budget": daily_budget or None,
+        "budget_used_pct": round(100 * total_tokens / daily_budget, 1) if daily_budget and hours == 24 else None,
+    }
+    return {
+        "llm": llm,
+        "llm_agents": agents,
+        "llm_models": [{"model": r.get("model") or "unknown", "calls": _count(r.get("calls")),
+                        "input_tokens": _count(r.get("input")), "output_tokens": _count(r.get("output")),
+                        "cost_usd": round(_num(r.get("cost")), 6)} for r in results.get("llm_models", [])],
+        "llm_trend": [{"time": r.get("bucket", ""), "input_tokens": _count(r.get("input")),
+                       "output_tokens": _count(r.get("output")), "cost_usd": round(_num(r.get("cost")), 6)}
+                      for r in results.get("llm_trend", [])],
+        "top_cases": sorted(cases, key=lambda c: (-c["tokens"], c["case_id"]))[:TOP_CASES],
+        "mcp_tools": [{"tool": r.get("tool") or "unknown", "calls": _count(r.get("calls")),
+                       "p95_ms": to_number(r.get("p95")), "errors": mcp_errors.get(r.get("tool", ""), 0)}
+                      for r in results.get("mcp_tools", [])],
+        "ask": {"questions": _count(ask.get("questions")), "avg_tool_calls": to_number(ask.get("tools")),
+                "p95_ms": to_number(ask.get("p95"))},
+    }
+
+
+def add_approved(summary_: dict[str, Any], approved: int) -> dict[str, Any]:
+    """Cost per approved SAR: the window's LLM cost over the cases approved in it (from the database)."""
+    llm = summary_.get("llm")
+    if not summary_.get("enabled") or llm is None:
+        return summary_
+    per = round(llm["cost_usd"] / approved, 6) if approved else None
+    return {**summary_, "llm": {**llm, "approved_cases": approved, "cost_per_approved_sar": per}}
+
+
+def build_summary(results: dict[str, list[dict[str, str]]], hours: int, daily_budget: int = 0) -> dict[str, Any]:
     """Shapes the query rows into the page's response. Pure, so it is tested without AWS."""
     runs = results.get("runs", [{}])[0] if results.get("runs") else {}
     errors = results.get("case_errors", [{}])[0] if results.get("case_errors") else {}
     node_errors = {r.get("node", ""): _count(r.get("errors")) for r in results.get("node_errors", [])}
     return {
+        **build_llm(results, hours, daily_budget),
         "enabled": True,
         "window_hours": hours,
         "case_runs": _count(runs.get("runs")),
@@ -96,11 +222,13 @@ def build_summary(results: dict[str, list[dict[str, str]]], hours: int) -> dict[
     }
 
 
-def _run_queries(client: Any, group: str, start: int, end: int) -> dict[str, list[dict[str, str]]]:
-    """Starts every panel's query, then polls until each completes or the timeout passes."""
+def _run_queries(client: Any, groups: str | list[str], start: int, end: int,
+                 panels: dict[str, str] | None = None) -> dict[str, list[dict[str, str]]]:
+    """Starts every panel's query over all log groups, then polls until each completes or the timeout passes."""
+    names = [groups] if isinstance(groups, str) else groups
     pending = {
-        name: client.start_query(logGroupName=group, startTime=start, endTime=end, queryString=q, limit=1000)["queryId"]
-        for name, q in QUERIES.items()
+        name: client.start_query(logGroupNames=names, startTime=start, endTime=end, queryString=q, limit=1000)["queryId"]
+        for name, q in (panels or QUERIES).items()
     }
     done: dict[str, list[dict[str, str]]] = {}
     deadline = time.monotonic() + POLL_TIMEOUT_S
@@ -121,7 +249,8 @@ def _run_queries(client: Any, group: str, start: int, end: int) -> dict[str, lis
 
 def summary(hours: int) -> dict[str, Any]:
     settings = get_settings()
-    if not settings.observability_log_group:
+    groups = log_groups(settings.observability_log_group)
+    if not groups:
         return {"enabled": False}
     hours = hours if hours in WINDOWS_H else WINDOWS_H[0]
     now = time.time()
@@ -131,11 +260,11 @@ def summary(hours: int) -> dict[str, Any]:
     region = settings.observability_region or settings.bedrock_region
     client = boto3.client("logs", region_name=region)
     try:
-        raw = _run_queries(client, settings.observability_log_group, int(now - hours * 3600), int(now))
+        raw = _run_queries(client, groups, int(now - hours * 3600), int(now), queries(hours))
     except (BotoCoreError, ClientError, ObservabilityError) as exc:
         # Log the class only: the message can carry provider detail that does not belong in app logs.
         log.warning("observability query failed: %s", type(exc).__name__)
         raise ObservabilityError("could not read the logs") from exc
-    result = build_summary(raw, hours)
+    result = build_summary(raw, hours, settings.llm_daily_token_budget)
     _cache[hours] = (now, result)
     return result

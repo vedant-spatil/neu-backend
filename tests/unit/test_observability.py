@@ -49,6 +49,7 @@ class _Settings:
     observability_log_group = None
     observability_region = None
     bedrock_region = "ap-south-1"
+    llm_daily_token_budget = 0
 
 
 def test_summary_is_disabled_without_a_log_group(monkeypatch) -> None:
@@ -93,9 +94,10 @@ def test_summary_uses_the_cache_within_the_ttl(monkeypatch) -> None:
 
     calls = {"n": 0}
 
-    def fake_run(client, group, start, end):
+    def fake_run(client, groups, start, end, panels):
         calls["n"] += 1
-        return {name: [] for name in obs.QUERIES}
+        assert groups == ["/neu/api"] and "llm_trend" in panels
+        return {name: [] for name in panels}
 
     monkeypatch.setattr(obs, "get_settings", lambda: Configured())
     monkeypatch.setattr(obs.boto3, "client", lambda *a, **k: object())
