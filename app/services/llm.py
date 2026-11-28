@@ -39,6 +39,16 @@ class LlmError(RuntimeError):
     """Raised when a call fails after retries. Callers mark the node failed."""
 
 
+def error_kind(exc: LlmError) -> str:
+    """rate_limited, rejected or failed: safe to log and to show, unlike the message (which may quote the provider)."""
+    text = str(exc)
+    if "rate limited" in text or "HTTP 429" in text:
+        return "rate_limited"
+    if "rejected" in text:
+        return "rejected"
+    return "failed"
+
+
 @dataclass(frozen=True)
 class Request:
     url: str

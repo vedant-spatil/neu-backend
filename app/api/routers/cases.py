@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -27,6 +28,7 @@ from app.services.dashboard import dashboard_payload, trends_payload
 from app.services.notify import notify, notify_admins
 from app.services.pii import decrypt_map
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["cases"])
 
 _admin = require_role("admin")
@@ -355,7 +357,13 @@ def ask_case(case_id: int, body: AskIn, user: User = Depends(current_user),
     try:
         result = ask_service.ask(db, case, body.question)
     except llm.LlmError as exc:
-        raise HTTPException(status_code=502, detail="the assistant could not answer; try again shortly") from exc
+        kind = llm.error_kind(exc)
+        log.warning("ask on case %s failed: %s", case_id, kind)
+        if kind == "rate_limited":
+            raise HTTPException(status_code=503, detail="The LLM provider's rate limit is reached. Try again later.") from exc
+        detail = ("The LLM provider rejected the request." if kind == "rejected"
+                  else "The assistant could not answer. Try again shortly.")
+        raise HTTPException(status_code=502, detail=detail) from exc
     return AskOut(answer=result.answer, cited_txn_ids=result.cited_txn_ids, tool_calls=result.tool_calls)
 
 
