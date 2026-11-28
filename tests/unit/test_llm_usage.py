@@ -161,6 +161,13 @@ def test_long_retry_after_fails_at_once(monkeypatch, caplog):
     assert line["throttled"] == 1 and line["status"] == "error"
 
 
+def test_error_kind_is_safe_to_show():
+    assert llm.error_kind(llm.LlmError("groq m rate limited (TPD): retry after 431s")) == "rate_limited"
+    assert llm.error_kind(llm.LlmError("groq m failed after 3 attempts: LlmError: HTTP 429 (TPM)")) == "rate_limited"
+    assert llm.error_kind(llm.LlmError("groq m rejected: HTTP 400: bad schema")) == "rejected"
+    assert llm.error_kind(llm.LlmError("groq m failed after 3 attempts: ReadTimeout")) == "failed"
+
+
 def test_no_wait_after_the_last_attempt(monkeypatch):
     _use(monkeypatch)
     waits: list[float] = []
