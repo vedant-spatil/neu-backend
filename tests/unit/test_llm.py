@@ -46,7 +46,8 @@ def _bedrock_ok(payload: dict[str, Any]) -> httpx.Response:
 
 
 def _settings(provider: str = "groq", **overrides: str) -> SimpleNamespace:
-    base = {"llm_provider": provider, "groq_api_key": "groq-test", "bedrock_api_key": "bedrock-test",
+    base = {"llm_provider": provider, "groq_api_key": "groq-test", "groq_json_mode": "tool",
+            "bedrock_api_key": "bedrock-test",
             "bedrock_region": "ap-south-1", "llm_cache_read": True, "llm_model_heavy": "", "llm_model_light": "",
             "llm_price_heavy_in": 0.0, "llm_price_heavy_out": 0.0, "llm_price_light_in": 0.0,
             "llm_price_light_out": 0.0}

@@ -172,7 +172,29 @@ def test_critic_lists_unsupported_claims_and_dropped_ids(monkeypatch, events, sa
     out = agents.sar_critic(None, {**STATE, "sar_draft": DRAFT, "sar_dropped_ids": 2})  # type: ignore[arg-type]
     kinds = [f["kind"] for f in out["sar_review"]["findings"]]
     assert kinds == ["dropped_citation", "unsupported_claim"]
-    assert events[0][3] == {"findings": 2, "unsupported": 1, "llm_error": False}
+    assert events[0][3] == {"findings": 2, "unsupported": 1, "llm_error": False, "llm_skipped": False}
+
+
+def test_gated_critic_skips_the_llm_on_a_clean_draft(monkeypatch, events, sar_stubs):
+    _settings(monkeypatch, sar_critic_enabled=True, sar_critic_gated=True)
+    monkeypatch.setattr(agents.llm, "complete_json", lambda *_a, **_k: pytest.fail("clean draft: no LLM call"))
+    out = agents.sar_critic(None, {**STATE, "sar_draft": DRAFT})  # type: ignore[arg-type]
+    assert out["sar_review"]["llm_skipped"] is True and events[0][3]["llm_skipped"] is True
+
+
+def test_gated_critic_runs_the_llm_when_a_code_check_fails(monkeypatch, events, sar_stubs):
+    _settings(monkeypatch, sar_critic_enabled=True, sar_critic_gated=True)
+    calls: list[int] = []
+    monkeypatch.setattr(agents.llm, "complete_json", lambda *_a, **_k: calls.append(1) or {"unsupported_claims": []})
+    draft = {**DRAFT, "narrative": "PARTY_001 and PARTY_007 show round-trip layering."}
+    out = agents.sar_critic(None, {**STATE, "sar_draft": draft, "typologies": [{"name": "layering"}]})  # type: ignore[arg-type]
+    kinds = {f["kind"]: f["detail"] for f in out["sar_review"]["findings"]}
+    assert kinds == {"typology_not_proposed": "round_trip", "unknown_party": "PARTY_007"} and calls == [1]
+
+
+def test_code_findings_word_limit():
+    long = {**DRAFT, "narrative": "word " * 251}
+    assert [f["kind"] for f in agents._sar_code_findings(STATE, long, {"S": "PARTY_001"})] == ["too_long"]
 
 
 def test_critic_llm_failure_keeps_code_findings(monkeypatch, events, sar_stubs):
@@ -261,7 +283,27 @@ def test_ask_flags_an_answer_when_every_tool_failed(monkeypatch, ask_case):
     ])
     out = ask.ask(db, case, "who received funds?", complete=lambda _db, **_k: next(steps))  # type: ignore[arg-type]
     assert out.tool_calls[0]["ok"] is False
-    assert out.answer == f"{ask.ALL_TOOLS_FAILED} PARTY_002 received funds."
+    assert out.answer == f"{ask.NOT_CHECKED} PARTY_002 received funds."
+
+
+def test_grounding_flags_flow_answers_without_tools_and_unknown_accounts():
+    summary = {"parties": {"PARTY_001": "812F0D2B0"}, "sar": {"narrative": "812F03F30 sent funds"}}
+    ok = [{"tool": "counterparties", "output": {"result": {"in": {"largest": [{"account": "812F042A0"}]}}}}]
+    # A flow question answered from the summary only.
+    assert ask.grounding("812F03F30 sent funds.", "who received funds?", summary, []) == ["not_checked"]
+    # Not a flow question, no tools: fine.
+    assert ask.grounding("Summary of PARTY_001.", "summarize the report", summary, []) == []
+    # An account in neither the summary nor a tool result.
+    assert ask.grounding("812F042A0 and 812F0AAAA sent funds.", "who sent funds?", summary, ok) == [
+        "unknown_accounts:812F0AAAA"]
+
+
+def test_ask_counterparties_tool_is_scoped_to_case_accounts(monkeypatch):
+    seen: list[tuple] = []
+    monkeypatch.setattr(ask.tools, "counterparties", lambda *a: seen.append(a) or {"in": {"largest": [{"txn_id": 7}]}})
+    out = ask.call_tool(5, {"S"}, "counterparties", {"account_id": "S", "start": "s", "end": "e"})
+    assert seen == [("S", "s", "e", 5)] and ask._txn_ids(out) == {7}
+    assert "error" in ask.call_tool(5, {"S"}, "counterparties", {"account_id": "Z", "start": "s", "end": "e"})
 
 
 def test_ask_stops_after_the_tool_budget(monkeypatch, ask_case):

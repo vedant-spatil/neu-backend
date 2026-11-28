@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,11 +32,18 @@ from app.services.telemetry import context as telemetry_context
 from app.services.telemetry import timed
 
 MAX_QUESTION_CHARS = 1000
-MAX_RESULT_ITEMS = 10
-MAX_RESULT_CHARS = 4000
+MAX_RESULT_ITEMS = 20  # flows.MAX_ROWS_PER_SIDE rows fit
+MAX_RESULT_CHARS = 8000
 ASK_MAX_TOKENS = 1200
-# Put in front of an answer when every tool call failed: it rests on the case summary alone.
-ALL_TOOLS_FAILED = "Note: every tool call failed, so this answer uses only the case summary."
+# Grounding checks on the answer, in code (no extra LLM call). A failed check adds a note in front of the answer.
+NOT_CHECKED = "Note: not checked against the transaction data (no tool call succeeded); this rests on the case summary."
+UNKNOWN_ACCOUNTS = "Note: these account ids are not in the case data or tool results:"
+# A question about money moving needs a successful tool call before its answer counts as checked.
+FLOW_WORDS = re.compile(r"\b(sen[dt]|receiv|paid|pay|transfer|counterpart|flow|fund|money|deposit|withdr|incoming|"
+                        r"outgoing|inflow|outflow)", re.IGNORECASE)
+# Account-id-like words in an answer: 8 or more letters and digits, with at least one of each (812F0D2B0).
+ACCOUNT_LIKE = re.compile(r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,64}\b")
+SAR_NOTE = "draft narrative; cites at most 10 transactions, so it is not a full list of the case's transactions"
 
 
 @dataclass
@@ -55,18 +63,45 @@ def _trim(value: Any) -> Any:
 
 
 def _txn_ids(value: Any) -> set[int]:
-    """Every integer under a "txn_ids" or "cited_txn_ids" key, anywhere in a tool result or summary."""
+    """Every integer under a "txn_id", "txn_ids" or "cited_txn_ids" key, anywhere in a tool result or summary."""
     found: set[int] = set()
     if isinstance(value, dict):
         for k, v in value.items():
             if k in ("txn_ids", "cited_txn_ids", "evidence_txn_ids") and isinstance(v, list):
                 found |= {i for i in v if isinstance(i, int)}
+            elif k == "txn_id" and isinstance(v, int):
+                found.add(v)
             else:
                 found |= _txn_ids(v)
     elif isinstance(value, list):
         for v in value:
             found |= _txn_ids(v)
     return found
+
+
+def _strings(value: Any) -> set[str]:
+    """Every string value (and the words in it) anywhere in a summary or tool result."""
+    if isinstance(value, str):
+        return {value, *ACCOUNT_LIKE.findall(value)}
+    if isinstance(value, dict):
+        return set().union(*(_strings(v) for v in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(_strings(v) for v in value)) if value else set()
+    return set()
+
+
+def grounding(answer: str, question: str, summary: dict[str, Any], transcript: list[dict[str, Any]]) -> list[str]:
+    """Checks the answer against what the model was given (no LLM). Returns the failed checks: "not_checked" when no
+    tool call succeeded and tools were tried or the question is about money moving; "unknown_accounts:<ids>" when the
+    answer names account ids found in neither the summary nor a successful tool result."""
+    ok = [t["output"] for t in transcript if "error" not in t["output"]]
+    failed: list[str] = []
+    if not ok and (transcript or FLOW_WORDS.search(question)):
+        failed.append("not_checked")
+    unknown = sorted(set(ACCOUNT_LIKE.findall(answer)) - _strings([summary, ok, question]))
+    if unknown:
+        failed.append("unknown_accounts:" + ", ".join(unknown[:10]))
+    return failed
 
 
 def case_summary(db: Session, case: Case) -> dict[str, Any]:
@@ -89,18 +124,23 @@ def case_summary(db: Session, case: Case) -> dict[str, Any]:
             "ts": alert.ts.isoformat(), "rules": list(alert.rules or []), "risk_score": alert.risk_score,
             "txn_ids": [int(i) for i in (alert.raw_json or {}).get("txn_ids", [])][:20]},
         "typologies": (typology or {}).get("names", []),
-        "sar": None if sar is None else {"activity": sar.get("activity"), "narrative": sar.get("narrative"),
-                                         "cited_txn_ids": sar.get("cited_txn_ids", [])},
+        "sar": None if sar is None else {"note": SAR_NOTE, "activity": sar.get("activity"),
+                                         "narrative": sar.get("narrative"), "cited_txn_ids": sar.get("cited_txn_ids", [])},
     }
 
 
 def call_tool(case_id: int, accounts: set[str], tool: str, args: dict[str, Any]) -> dict[str, Any]:
     """Runs one MCP tool for this case. A refusal or failure comes back as {"error": ...} for the model to read."""
     try:
-        if tool == "graph_template":
+        if tool == "counterparties":
             if args.get("account_id") not in accounts:
                 return {"error": "account_id must be one of this case's parties"}
-            result: Any = tools.graph_template(str(args.get("name")), str(args["account_id"]), str(args.get("start")),
+            result: Any = tools.counterparties(str(args["account_id"]), str(args.get("start")), str(args.get("end")),
+                                               case_id)
+        elif tool == "graph_template":
+            if args.get("account_id") not in accounts:
+                return {"error": "account_id must be one of this case's parties"}
+            result = tools.graph_template(str(args.get("name")), str(args["account_id"]), str(args.get("start")),
                                                str(args.get("end")), case_id)
         elif tool == "screen_party":
             result = tools.screen_party(case_id, str(args.get("party_token")))
@@ -152,12 +192,16 @@ def ask(db: Session, case: Case, question: str, complete: Complete | None = None
             transcript.append({"tool": tool, "args": args, "output": result if len(text) <= MAX_RESULT_CHARS
                                else {"note": "result cut to fit", "text": text[:MAX_RESULT_CHARS]}})
         line["tool_calls"] = len(transcript)
-    known = _txn_ids(summary) | _txn_ids([t["output"] for t in transcript])
-    cited = [i for i in out.get("cited_txn_ids") or [] if isinstance(i, int) and i in known]
-    answer = pii.scrub_text(str(out.get("answer") or "").strip(), names) or "No answer was produced; try rewording."
+        known = _txn_ids(summary) | _txn_ids([t["output"] for t in transcript])
+        cited = [i for i in out.get("cited_txn_ids") or [] if isinstance(i, int) and i in known]
+        answer = pii.scrub_text(str(out.get("answer") or "").strip(), names) or "No answer was produced; try rewording."
+        failed = grounding(answer, scrubbed, summary, transcript)
+        # Names of the failed checks only; the account ids stay out of telemetry.
+        line["grounding"] = [f.split(":")[0] for f in failed] or ["ok"]
+    notes = [NOT_CHECKED if f == "not_checked" else f"{UNKNOWN_ACCOUNTS} {f.split(':', 1)[1]}." for f in failed]
+    answer = " ".join([*notes, answer])
     calls = [{"tool": t["tool"], "args": t["args"], "ok": "error" not in t["output"]} for t in transcript]
-    if calls and not any(c["ok"] for c in calls):
-        answer = f"{ALL_TOOLS_FAILED} {answer}"
     write_event(db, case.id, "ask", "answered", {
-        "question_sha256": hashlib.sha256(question.encode()).hexdigest(), "tool_calls": len(calls), "cited": len(cited)})
+        "question_sha256": hashlib.sha256(question.encode()).hexdigest(), "tool_calls": len(calls), "cited": len(cited),
+        "grounding": line["grounding"]})
     return AskResult(answer=answer, cited_txn_ids=cited, tool_calls=calls)

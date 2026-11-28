@@ -35,7 +35,8 @@ class FakeSession:
 
 
 def _settings(provider: str = "bedrock", **overrides: Any) -> SimpleNamespace:
-    base = {"llm_provider": provider, "groq_api_key": "groq-test", "bedrock_api_key": "bedrock-test",
+    base = {"llm_provider": provider, "groq_api_key": "groq-test", "groq_json_mode": "tool",
+            "bedrock_api_key": "bedrock-test",
             "bedrock_region": "ap-south-1", "llm_cache_read": True, "llm_model_heavy": HEAVY,
             "llm_model_light": LIGHT, "llm_price_heavy_in": 3.0, "llm_price_heavy_out": 15.0,
             "llm_price_light_in": 1.0, "llm_price_light_out": 5.0}
@@ -193,6 +194,34 @@ def test_missing_tool_call_every_time_fails_with_names_only(monkeypatch):
     with pytest.raises(llm.LlmError, match=r"got text only") as exc:
         _call(FakeSession(), model=LIGHT)
     assert "PARTY_001" not in str(exc.value) and llm.error_kind(exc.value) == "bad_reply"
+
+
+def test_schema_mode_sends_response_format_and_reads_content(monkeypatch, caplog):
+    from app.orchestration.prompts import ASK_SCHEMA
+
+    _use(monkeypatch, provider="groq", groq_json_mode="schema")
+    sent: list[dict[str, Any]] = []
+
+    def post(req):
+        sent.append(req.body)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(ANSWER)}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+
+    monkeypatch.setattr(llm, "_post", post)
+    with caplog.at_level(logging.INFO, logger="neu.telemetry"):
+        assert _call(FakeSession(), model=LIGHT) == ANSWER
+    fmt = sent[0]["response_format"]["json_schema"]
+    assert "tools" not in sent[0] and fmt["name"] == "typology_out" and fmt["strict"] is False  # SCHEMA is open
+    assert _llm_lines(caplog)[0]["json_mode"] == "schema"
+    assert llm.strict_ok(ASK_SCHEMA) is True
+
+
+def test_text_json_without_a_tool_call_is_accepted():
+    payload = {"choices": [{"message": {"content": json.dumps(ANSWER)}}]}
+    assert llm._groq_parse(payload, "typology_out") == ANSWER
+    wrong_tool = {"choices": [{"message": {"content": "{}", "tool_calls": [{"function": {"name": "x"}}]}}]}
+    with pytest.raises(llm.LlmError, match=r"\['x'\]"):
+        llm._groq_parse(wrong_tool, "typology_out")
 
 
 def test_no_wait_after_the_last_attempt(monkeypatch):

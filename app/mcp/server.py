@@ -27,6 +27,7 @@ server: MCPServer[Any] = MCPServer(
     instructions=(
         "Read-only tools for an AML case. Parties are case tokens such as PARTY_001, never names. "
         "Graph queries are named templates (fan_out, fan_in, cycle) over a window of at most 7 days. "
+        "For who sent or received money, use counterparties. "
         "Cite transaction IDs from tool results only."
     ),
 )
@@ -45,6 +46,14 @@ def graph_template(name: str, account_id: str, start: str, end: str, case_id: in
     """Runs a named graph template (fan_out, fan_in or cycle) for one account between two ISO 8601 timestamps, at
     most 7 days apart. Returns the matching paths with their transaction IDs."""
     return _run(tools.graph_template, name, account_id, start, end, case_id)
+
+
+@server.tool()
+def counterparties(account_id: str, start: str, end: str, case_id: int | None = None) -> dict[str, Any]:
+    """Who sent money to an account ("in") and who received money from it ("out") between two ISO 8601 timestamps,
+    at most 7 days apart. Counts and per-currency totals cover the whole window; the largest 20 transactions per side
+    are listed with their IDs. Self-transfers are counted apart."""
+    return _run(tools.counterparties, account_id, start, end, case_id)
 
 
 @server.tool()
